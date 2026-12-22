@@ -1,0 +1,77 @@
+[package]
+name = "paperpath"
+version = "0.1.0"
+edition = "2024"
+description = "Drive document scanners directly: WIA 2.0 and TWAIN on Windows, SANE (scanimage) on Linux, behind one small blocking trait."
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["scanner", "twain", "wia", "sane", "scanning"]
+categories = ["hardware-support", "multimedia::images", "os::windows-apis"]
+# Set before publishing:
+# repository = ""
+include = [
+    "src/**/*.rs",
+    "tests/**/*.rs",
+    "examples/**/*.rs",
+    "tools/gen_twain_abi.py",
+    "Cargo.toml",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+]
+
+# Stands alone even when checked out inside another workspace's directory.
+[workspace]
+
+[package.metadata.docs.rs]
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+
+# This crate is where the platform FFI lives (COM for WIA, a DLL entry point for
+# TWAIN), so that an application can keep `unsafe_code = "deny"` for itself.
+[lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+# `&raw const` reads worse than `&x as *const _` at the COM call sites, and the
+# two-line COM accessors are worth inlining.
+ref_as_ptr = "allow"
+inline_always = "allow"
+
+[dependencies]
+thiserror = "2.0.17"
+log = "0.4.32"
+serde = { version = "1.0", features = ["derive"] }
+# BMP and JPEG are what WIA devices hand back; every backend returns PNG.
+image = { version = "0.25", default-features = false, features = ["bmp", "png", "jpeg"] }
+
+# The `scanimage` backend shells out, so it does not exist on wasm.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+uuid = { version = "1.18", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+# WIA: generated COM interfaces and the `#[implement]` macro for the callback.
+windows = { version = "0.101", features = [
+    "Win32_Devices_ImageAcquisition",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+] }
+windows-core = "0.101"
+# TWAIN: load the DSM, resolve `DSM_Entry`, a hidden window and a message pump.
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+env_logger = "0.11.8"

@@ -1,0 +1,5 @@
+# Panicking is how a test reports failure; the panic-avoidance lints in
+# Cargo.toml are for library code.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
