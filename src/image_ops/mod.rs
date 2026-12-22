@@ -31,6 +31,14 @@ use image::{
 };
 use thiserror::Error;
 
+mod bake;
+mod scale;
+mod whiten;
+
+pub use bake::*;
+pub use scale::*;
+pub use whiten::*;
+
 pub use crate::orientation::{
     AxisEvidence,
     OrientationEstimate,
