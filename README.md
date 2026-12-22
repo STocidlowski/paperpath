@@ -108,6 +108,25 @@ process cannot load a 32-bit-only data source, and there is no broker to
 bridge that), macOS, eSCL, a `saned`
 network client, and cancelling a scan in progress.
 
+Known limits, none of them fixed by packaging this as a crate:
+
+* **One capability list per device**, not per source. A flatbed and a feeder
+  on one device may accept different resolutions; the list is one item's.
+* **WIA drives the first transferable item** whatever source the request
+  names, so `Flatbed` and `ADF Duplex` can reach the same item.
+* **The SANE capability probe names no `--source`**, so it reads the default
+  source's options. Unverified against a driver that narrows them per source.
+* **Only SANE has an acquisition deadline** (ten minutes, for the whole run,
+  not reset as pages land). A WIA or TWAIN driver that hangs holds the calling
+  thread, and `acquire` takes no cancel signal on any backend.
+* **A SANE audit is sequential** and its device listing is the floor of every
+  search: around ten seconds with four devices on the machine it was measured
+  on. A probe already running when the audit budget is spent is let finish.
+* **`scanimage -A` can list an option the hardware has switched off**, which
+  `--help` hid; such a value is snapped rather than sent, but it is offered.
+* **`image_ops::decode` reads what this crate's `image` features cover**: PNG,
+  JPEG and BMP. Enable more in your own manifest if you feed it other formats.
+
 The TWAIN protocol logic is written against a trait and tested on every host
 with a scripted fake source manager, so `cargo test` exercises it on Linux too.
 

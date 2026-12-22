@@ -34,6 +34,7 @@ use thiserror::Error;
 pub use crate::orientation::{
     AxisEvidence,
     OrientationEstimate,
+    WORKING_LONG_EDGE as ORIENTATION_WORKING_EDGE,
     estimate_orientation,
 };
 
@@ -48,7 +49,7 @@ const STEP: u32 = 4;
 ///
 /// Generous on purpose: clipping a document's own edge is a data loss, whereas
 /// a few millimetres of retained margin costs almost nothing after compression.
-const MARGIN_PX: u32 = 24;
+pub const MARGIN_PX: u32 = 24;
 
 /// A page's quarter-turn orientation.
 ///
@@ -604,7 +605,8 @@ pub fn content_bounds(image: &DynamicImage, tolerance: u8) -> Option<(u32, u32, 
 /// [`content_bounds`] visiting every `step`-th pixel of every `step`-th row. A stroke thinner
 /// than `step` that lies between the sampled rows and columns is never seen, so a caller whose
 /// image is small and whose edges matter (a signature's underline flourish) passes `1`.
-fn content_bounds_every(image: &DynamicImage, tolerance: u8, step: u32) -> Option<(u32, u32, u32, u32)> {
+#[must_use]
+pub fn content_bounds_every(image: &DynamicImage, tolerance: u8, step: u32) -> Option<(u32, u32, u32, u32)> {
     let step = usize::try_from(step.max(1)).unwrap_or(1);
     let gray = image.to_luma8();
     let (width, height) = (gray.width(), gray.height());
@@ -700,9 +702,9 @@ pub enum Background {
     /// it, and rows of one flat colour above and below are driver padding.
     /// Nothing is assumed about the colour, so this suits the gray backings
     /// most sheet-fed scanners have (an Epson ES-500W, a Brother ADS-2700W)
-    /// without being told which gray. When no sheet stands out — white paper
-    /// on a white backing, or a sheet as wide as the frame — it trims as
-    /// [`Self::Light`] does.
+    /// without being told which gray. Edges that measure black get the
+    /// [`Self::Dark`] rules, and white edges, or none even enough to measure,
+    /// the [`Self::Light`] ones: see [`frame_backing`].
     Measured,
 }
 
@@ -1212,12 +1214,7 @@ fn padded_box(gray: &GrayImage, (rows, columns): (Span, Span), margin: u32) -> (
 pub fn crop_to_document(image: &DynamicImage, background: Background, dpi: Option<u32>) -> DynamicImage {
     match background {
         Background::Light => crop_to_content(image, DEFAULT_TOLERANCE),
-        Background::Measured => measure_backing(image)
-            .and_then(|backing| sheet_bounds_on_backing(image, backing, true))
-            .map_or_else(
-                || crop_to_content(image, DEFAULT_TOLERANCE),
-                |(x, y, width, height)| image.crop_imm(x, y, width, height),
-            ),
+        Background::Measured => crop_to_frame_backing(image, frame_backing(image), dpi),
         Background::Dark => document_bounds_on_dark(image, dpi).map_or_else(
             || image.clone(),
             |(x, y, width, height)| image.crop_imm(x, y, width, height),
@@ -1338,6 +1335,73 @@ fn row_is_flat(rgb: &RgbImage, y: u32) -> bool {
     low.iter().zip(high).all(|(low, high)| high - low <= FLAT_ROW_SPREAD)
 }
 
+/// At or below this in every channel, a measured backing is a black one.
+///
+/// The black backing measured so far reads 0 to 8 (Ambir nScan 690gt) and the
+/// gray ones 160 to 190 (Brother ADS-2700W, Epson ES-500W); nothing is known
+/// to sit between.
+pub const BLACK_BACKING_CEILING: u8 = 48;
+
+/// Whether a measured backing is white, by the measure the light trim uses:
+/// within [`DEFAULT_TOLERANCE`] of full white in every channel.
+fn is_white_backing(backing: [u8; 3]) -> bool {
+    backing
+        .iter()
+        .all(|channel| *channel >= u8::MAX - DEFAULT_TOLERANCE)
+}
+
+/// What a frame's own edges say its scanner's backing is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FrameBacking {
+    /// White or near it, or nothing even enough to measure. The document is
+    /// whatever is darker; trimmed as [`Background::Light`].
+    Light,
+    /// Black or near it ([`BLACK_BACKING_CEILING`]). Trimmed and judged as
+    /// [`Background::Dark`].
+    Dark,
+    /// Any other even colour, such as the gray of most sheet-fed scanners:
+    /// the sheet is the solid region that differs from it.
+    Tone([u8; 3]),
+}
+
+/// Read a frame's backing off its own side edges ([`measure_backing`]) and
+/// say which rules it calls for.
+///
+/// This is what [`Background::Measured`] does, split in two so that a caller
+/// can know the answer: a duplex job can then hold both sides of a sheet to
+/// one backing, and a page on black can be judged as one afterwards.
+///
+/// White is [`FrameBacking::Light`] on purpose, even when the edges are
+/// evenly white. A white sheet cannot be told from a white backing, and a
+/// page that fills the frame has its own paper at the edges; treating that as
+/// a backing boxed a page to its largest tinted panel and dropped its header
+/// and page number (found in review, 2026-12-22).
+#[must_use]
+pub fn frame_backing(image: &DynamicImage) -> FrameBacking {
+    match measure_backing(image) {
+        Some(backing) if backing.iter().all(|channel| *channel <= BLACK_BACKING_CEILING) => FrameBacking::Dark,
+        Some(backing) if !is_white_backing(backing) => FrameBacking::Tone(backing),
+        _ => FrameBacking::Light,
+    }
+}
+
+/// Trim a frame to its document against the backing [`frame_backing`] found.
+///
+/// [`FrameBacking::Tone`] boxes the sheet ([`sheet_bounds_on_backing`]) and,
+/// where no sheet stands out, trims as light. `dpi` is only read on a dark
+/// backing.
+#[must_use]
+pub fn crop_to_frame_backing(image: &DynamicImage, backing: FrameBacking, dpi: Option<u32>) -> DynamicImage {
+    match backing {
+        FrameBacking::Light => crop_to_content(image, DEFAULT_TOLERANCE),
+        FrameBacking::Dark => crop_to_document(image, Background::Dark, dpi),
+        FrameBacking::Tone(tone) => sheet_bounds_on_backing(image, tone, true).map_or_else(
+            || crop_to_content(image, DEFAULT_TOLERANCE),
+            |(x, y, width, height)| image.crop_imm(x, y, width, height),
+        ),
+    }
+}
+
 /// The colour of a scanner's backing, whatever it is, measured from the left
 /// and right edges of a frame as captured, or [`None`] when the edges are not
 /// one even colour (the document reaches them).
@@ -1402,6 +1466,9 @@ fn span_of_runs(flags: &[bool], min_run: usize) -> Option<(usize, usize)> {
 /// `backing`: `(x, y, width, height)` of the box around everything that
 /// differs from it, or [`None`] when nothing sheet-sized and solid does.
 ///
+/// A `backing` that is white, or near it, has no sheet that can be told from
+/// it this way and always answers [`None`]: see [`frame_backing`].
+///
 /// The box holds the whole of a skewed sheet, corners included, and no
 /// margin is added. Thin lines of difference (dust, a sensor streak) outside
 /// the sheet are ignored. With `strip_padding`, rows at the top and bottom of
@@ -1414,6 +1481,13 @@ pub fn sheet_bounds_on_backing(
     backing: [u8; 3],
     strip_padding: bool,
 ) -> Option<(u32, u32, u32, u32)> {
+    // A sheet cannot be told from a white backing by being "not white": on a
+    // page that fills the frame the edges measured are the paper's own, and
+    // the solid thing that differs from them is a tinted panel or a picture,
+    // with the page's header and footer left outside its box.
+    if is_white_backing(backing) {
+        return None;
+    }
     let rgb = image.to_rgb8();
     let (width, height) = (rgb.width(), rgb.height());
     if width < EDGE_STRIP_PX * 4 || height < STEP {
@@ -1551,16 +1625,21 @@ impl Default for Tidy {
 pub fn tidy_page(bytes: &[u8], dpi: Option<u32>, options: &Tidy) -> Result<Vec<u8>, ImageOpError> {
     let mut image = decode(bytes)?;
     // Measured on the frame as captured, while its edges are still backing.
-    let backing = (options.background == Background::Measured)
-        .then(|| measure_backing(&image))
-        .flatten();
-    let level = options.background.level();
-    let fill = backing.unwrap_or([level, level, level]);
+    let backing = match options.background {
+        Background::Measured => frame_backing(&image),
+        Background::Light => FrameBacking::Light,
+        Background::Dark => FrameBacking::Dark,
+    };
+    let fill = match backing {
+        FrameBacking::Light => [u8::MAX; 3],
+        FrameBacking::Dark => [0; 3],
+        FrameBacking::Tone(tone) => tone,
+    };
     if options.crop {
-        image = crop_to_document(&image, options.background, dpi);
+        image = crop_to_frame_backing(&image, backing, dpi);
     }
     let mut resampled = false;
-    if options.deskew && options.background != Background::Dark {
+    if options.deskew && backing != FrameBacking::Dark {
         let estimate = estimate_skew(&image);
         if estimate.should_correct() {
             image = apply_deskew_colored(&image, estimate.angle_degrees, fill);
@@ -1573,14 +1652,15 @@ pub fn tidy_page(bytes: &[u8], dpi: Option<u32>, options: &Tidy) -> Result<Vec<u
         image = rotate_degrees_colored(&image, options.rotate_degrees, fill);
     }
     if resampled && options.crop {
-        // The corners the turn added are the measured colour, so the same
-        // colour finds the sheet again. The frame's edges are no longer
-        // backing, so it is not measured a second time.
-        let sheet = backing.and_then(|backing| sheet_bounds_on_backing(&image, backing, false));
-        image = match (sheet, options.background) {
-            (Some((x, y, width, height)), _) => image.crop_imm(x, y, width, height),
-            (None, Background::Dark) => crop_to_document(&image, Background::Dark, dpi),
-            (None, _) => crop_to_content(&image, DEFAULT_TOLERANCE),
+        image = match backing {
+            // The corners the turn added are the measured colour, so the same
+            // colour finds the sheet again. The frame's edges are no longer
+            // backing, so it is not measured a second time.
+            FrameBacking::Tone(tone) => sheet_bounds_on_backing(&image, tone, false).map_or_else(
+                || image.clone(),
+                |(x, y, width, height)| image.crop_imm(x, y, width, height),
+            ),
+            other => crop_to_frame_backing(&image, other, dpi),
         };
     }
     encode_png(&image)
@@ -2840,23 +2920,74 @@ mod gray_backing_tests {
     }
 
     #[test]
-    fn a_coloured_sheet_on_a_white_backing_is_found() {
-        let frame = RgbImage::from_fn(600, 1000, |x, y| {
+    fn a_coloured_sheet_on_a_white_backing_is_trimmed_by_the_light_rules() {
+        // It could be boxed, but not safely: nothing tells this frame from a
+        // white page that fills it and carries a tinted panel.
+        let frame = DynamicImage::ImageRgb8(RgbImage::from_fn(600, 1000, |x, y| {
             let level = 250 + u8::try_from((x * 7 + y * 13) % 5).unwrap();
             image::Rgb(if (100..500).contains(&x) && y < 600 { CREAM } else { [level; 3] })
-        });
-        let cropped = crop_to_document(&DynamicImage::ImageRgb8(frame), Background::Measured, None);
-        assert_eq!((cropped.width(), cropped.height()), (400, 600));
+        }));
+        assert_eq!(frame_backing(&frame), FrameBacking::Light);
+        let cropped = crop_to_document(&frame, Background::Measured, None);
+        let light = crop_to_document(&frame, Background::Light, None);
+        assert_eq!((cropped.width(), cropped.height()), (light.width(), light.height()));
     }
 
     #[test]
-    fn a_card_on_a_black_backing_is_found_by_measuring_too() {
-        let frame = RgbImage::from_fn(600, 1000, |x, y| {
+    fn edges_that_measure_black_get_the_dark_rules() {
+        let frame = DynamicImage::ImageRgb8(RgbImage::from_fn(432, 690, |x, y| {
             let level = u8::try_from((x * 7 + y * 13) % 5).unwrap();
-            image::Rgb(if (100..500).contains(&x) && (200..500).contains(&y) { [176; 3] } else { [level; 3] })
+            image::Rgb(if (40..390).contains(&x) && (30..230).contains(&y) { [176; 3] } else { [level; 3] })
+        }));
+        assert_eq!(frame_backing(&frame), FrameBacking::Dark);
+        let cropped = crop_to_document(&frame, Background::Measured, Some(100));
+        let dark = crop_to_document(&frame, Background::Dark, Some(100));
+        assert_eq!((cropped.width(), cropped.height()), (dark.width(), dark.height()));
+        assert!(cropped.height() < 400 && cropped.height() >= 200, "{}", cropped.height());
+    }
+
+    #[test]
+    fn a_gray_backing_is_a_tone_and_the_sheet_is_boxed_against_it() {
+        let frame = DynamicImage::ImageRgb8(frame());
+        assert_eq!(frame_backing(&frame), FrameBacking::Tone(GRAY));
+        let cropped = crop_to_frame_backing(&frame, FrameBacking::Tone(GRAY), None);
+        assert_eq!((cropped.width(), cropped.height()), (400, 600));
+    }
+
+    /// A letter page at 200 dpi that fills the frame, on a white backing: a
+    /// short header, a large tinted panel, a page number.
+    fn white_page_with_a_panel() -> DynamicImage {
+        let mut page = RgbImage::from_fn(1700, 2200, |x, y| {
+            let level = 250 + u8::try_from((x * 7 + y * 13) % 5).unwrap();
+            image::Rgb([level; 3])
         });
-        let cropped = crop_to_document(&DynamicImage::ImageRgb8(frame), Background::Measured, None);
-        assert_eq!((cropped.width(), cropped.height()), (400, 300));
+        let mut fill = |xs: std::ops::Range<u32>, ys: std::ops::Range<u32>, colour: [u8; 3]| {
+            for y in ys {
+                for x in xs.clone() {
+                    page.put_pixel(x, y, image::Rgb(colour));
+                }
+            }
+        };
+        fill(150..210, 120..140, [20; 3]); // a short header
+        fill(150..1550, 500..1600, [200, 215, 235]); // the panel
+        fill(830..870, 2080..2100, [20; 3]); // the page number
+        DynamicImage::ImageRgb8(page)
+    }
+
+    #[test]
+    fn a_white_page_with_a_tinted_panel_keeps_its_header_and_its_page_number() {
+        // Reported in review, 2026-12-22: the sheet fills the frame, so its
+        // own white edges are what is measured, the panel is solid enough to
+        // pass for a sheet, and the header and page number each mark under a
+        // twentieth of their rows. Boxing the panel drops both.
+        let page = white_page_with_a_panel();
+        assert_eq!(frame_backing(&page), FrameBacking::Light);
+        let cropped = crop_to_document(&page, Background::Measured, Some(200));
+        let light = crop_to_document(&page, Background::Light, Some(200));
+        assert_eq!((cropped.width(), cropped.height()), (light.width(), light.height()));
+        assert!(cropped.height() > 1900, "{}: header to page number", cropped.height());
+        // And asked directly, a white backing has no sheet to find.
+        assert_eq!(sheet_bounds_on_backing(&page, [252; 3], true), None);
     }
 
     #[test]

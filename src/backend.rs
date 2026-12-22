@@ -221,7 +221,7 @@ impl std::fmt::Display for ResolutionSnap {
 #[must_use]
 pub fn is_gray_mode(name: &str) -> bool {
     let lowered = name.to_ascii_lowercase();
-    ["gray", "gray", "grayscale", "grayscale"].contains(&lowered.as_str())
+    ["gray", "grey", "grayscale", "greyscale"].contains(&lowered.as_str())
 }
 
 /// Whether a backend color-mode name is the full-color one.
@@ -579,7 +579,7 @@ pub struct ScanRequest {
 /// identity document, and persisting it into the egui layout state — which is
 /// written to disk on every shutdown — would put PHI somewhere nobody expects
 /// to find it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ScannedPage {
     /// Encoded image bytes, as produced by the backend.
     pub bytes: Vec<u8>,
@@ -589,6 +589,19 @@ pub struct ScannedPage {
     /// says one (WIA's readback). `None` leaves the page's own header to
     /// answer — see `delivered_dpi` in the parent module.
     pub delivered_dpi: Option<u32>,
+}
+
+
+// Written by hand so that `{:?}` can never print a scanned page: only how much
+// of one there is.
+impl std::fmt::Debug for ScannedPage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScannedPage")
+            .field("bytes", &format_args!("<{} bytes>", self.bytes.len()))
+            .field("content_type", &self.content_type)
+            .field("delivered_dpi", &self.delivered_dpi)
+            .finish()
+    }
 }
 
 impl ScannedPage {
@@ -639,6 +652,14 @@ pub enum ScanError {
     #[error("The document feeder jammed. Clear the feeder before scanning again.")]
     FeederJammed,
 
+    /// The scanner is known to the system but is not answering: asleep,
+    /// switched off, unplugged, or off the network.
+    ///
+    /// Its own variant because the operator can fix it and nothing is wrong
+    /// with the scanner or the driver.
+    #[error("That scanner is offline. Check that it is powered on and connected, then try again.")]
+    Offline,
+
     /// The backend exited non-zero for some other reason.
     #[error("The scanner reported an error: {detail}")]
     Backend {
@@ -666,14 +687,15 @@ pub enum ScanError {
     /// No backend returns this. It is here for the application: pages carry
     /// [`ScannedPage::delivered_dpi`], and a caller that sizes its output from
     /// the requested resolution can refuse a mismatch with one shared error.
-    #[error(
-        "The scanner delivered these pages at {delivered} where {requested} dpi was asked for. Check the resolution setting and the scanner's own driver settings, then scan again."
-    )]
+    #[error("The scanner delivered these pages at {delivered} where {requested} dpi was asked for. {advice}")]
     DeliveredResolution {
         /// The resolution the request asked for.
         requested: u32,
         /// What arrived, in words: one resolution, or "different resolutions".
         delivered: String,
+        /// What the application wants done about it, as a sentence: only it
+        /// knows why the mismatch matters and where its settings are.
+        advice: String,
     },
 
     /// The backend could not be launched or its output could not be read.
@@ -1325,6 +1347,8 @@ Options specific to device `epsonds:libusb:001:002':
             assert!(!is_bitonal_mode(name), "{name} keeps its gray levels");
         }
         assert!(is_gray_mode("Gray") && is_gray_mode("grayscale"));
+        // Either spelling: drivers are not all American.
+        assert!(is_gray_mode("Grey") && is_gray_mode("Greyscale"));
         assert!(!is_gray_mode("Color") && !is_gray_mode("Lineart"));
     }
 
@@ -2135,6 +2159,18 @@ var ready = a || b || c || d;
             ..ScannerDevice::default()
         };
         assert_eq!(device.display_label(), "epsonds:libusb:001:002");
+    }
+
+    #[test]
+    fn a_page_never_prints_its_bytes() {
+        let page = ScannedPage {
+            bytes: b"somebody's driving licence".to_vec(),
+            content_type: "image/png",
+            delivered_dpi: Some(300),
+        };
+        let printed = format!("{page:?}");
+        assert!(printed.contains("<26 bytes>") && printed.contains("image/png"), "{printed}");
+        assert!(!printed.contains("115") && !printed.contains("licence"), "{printed}");
     }
 
     #[test]

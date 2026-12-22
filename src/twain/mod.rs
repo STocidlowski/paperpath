@@ -957,7 +957,7 @@ impl TwainRequest {
 /// this backend's output is identical to the WIA and SANE backends'. PNG rather
 /// than JPEG deliberately: these pages become clinical documents, and lossy
 /// artefacts are not a trade worth making silently.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TwainPage {
     /// PNG-encoded image bytes.
     pub bytes: Vec<u8>,
@@ -970,6 +970,18 @@ pub struct TwainPage {
     /// source rather than inferred from a write-then-readback. `None` when the
     /// source did not say and the raw header carried no density.
     pub delivered_dpi: Option<u32>,
+}
+
+// Written by hand so that `{:?}` can never print a scanned page: only how much
+// of one there is.
+impl std::fmt::Debug for TwainPage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TwainPage")
+            .field("bytes", &format_args!("<{} bytes>", self.bytes.len()))
+            .field("content_type", &self.content_type)
+            .field("delivered_dpi", &self.delivered_dpi)
+            .finish()
+    }
 }
 
 /// Why a TWAIN call could not be completed.

@@ -39,6 +39,7 @@ fn map_error(err: &TwainError) -> ScanError {
         TwainError::NoDevices => ScanError::NoDevices,
         TwainError::PaperEmpty => ScanError::FeederEmpty,
         TwainError::PaperJam => ScanError::FeederJammed,
+        TwainError::DeviceOffline => ScanError::Offline,
         other => ScanError::Backend {
             detail: other.to_string(),
         },
@@ -129,7 +130,7 @@ mod tests {
         assert_eq!(map_error(&TwainError::PaperJam), ScanError::FeederJammed);
         assert_eq!(map_error(&TwainError::NoDevices), ScanError::NoDevices);
         assert_eq!(map_error(&TwainError::Unsupported), ScanError::Unsupported);
-        assert!(matches!(map_error(&TwainError::DeviceOffline), ScanError::Backend { detail } if detail.contains("offline")));
+        assert_eq!(map_error(&TwainError::DeviceOffline), ScanError::Offline);
     }
 
     #[test]

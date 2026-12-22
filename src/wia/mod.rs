@@ -295,7 +295,7 @@ impl WiaRequest {
 /// PNG rather than JPEG deliberately: it is lossless, and these pages become
 /// clinical documents and identity photographs where introducing compression
 /// artefacts is not a trade worth making silently.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WiaPage {
     /// PNG-encoded image bytes.
     pub bytes: Vec<u8>,
@@ -306,6 +306,18 @@ pub struct WiaPage {
     /// density. `None` when neither said. The PNG in [`Self::bytes`] carries
     /// no density of its own, so this is the only place the answer survives.
     pub delivered_dpi: Option<u32>,
+}
+
+// Written by hand so that `{:?}` can never print a scanned page: only how much
+// of one there is.
+impl std::fmt::Debug for WiaPage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WiaPage")
+            .field("bytes", &format_args!("<{} bytes>", self.bytes.len()))
+            .field("content_type", &self.content_type)
+            .field("delivered_dpi", &self.delivered_dpi)
+            .finish()
+    }
 }
 
 /// Why a WIA call could not be completed.

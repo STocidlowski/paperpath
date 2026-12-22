@@ -42,8 +42,9 @@ fn map_error(err: &WiaError) -> ScanError {
         WiaError::NoDevices => ScanError::NoDevices,
         WiaError::PaperEmpty => ScanError::FeederEmpty,
         WiaError::PaperJam => ScanError::FeederJammed,
-        // No neutral equivalent yet — see this file's improvement list. The
-        // message is preserved so the operator still learns it is fixable.
+        WiaError::DeviceOffline => ScanError::Offline,
+        // No neutral equivalent; the message is carried so the operator still
+        // reads the driver's own reason.
         other => ScanError::Backend {
             detail: other.to_string(),
         },
@@ -171,14 +172,12 @@ mod tests {
     }
 
     #[test]
-    fn an_offline_scanner_still_explains_itself() {
-        // Flattened for now, but the operator-facing text has to survive the
-        // flattening or the message becomes useless.
+    fn an_offline_scanner_has_its_own_error() {
+        // A scanner asleep or unplugged is something the operator can fix, so
+        // it is not flattened into a generic backend failure.
         let mapped = map_error(&WiaError::DeviceOffline);
-        let ScanError::Backend { detail } = mapped else {
-            panic!("expected a backend error");
-        };
-        assert!(detail.contains("offline"), "unhelpful text: {detail}");
+        assert_eq!(mapped, ScanError::Offline);
+        assert!(mapped.to_string().contains("offline"));
     }
 
     #[test]

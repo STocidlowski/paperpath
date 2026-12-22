@@ -625,7 +625,7 @@ impl ImageAssembler {
 // ---------------------------------------------------------------------------
 
 /// One assembled page: raw pixels plus the geometry needed to interpret them.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct TransferredImage {
     /// The pixel bytes, in row order.
     pub bytes: Vec<u8>,
@@ -636,6 +636,19 @@ pub struct TransferredImage {
     pub info: ImageInfo,
     /// Strips that went into it.
     pub strips: usize,
+}
+
+// Written by hand so that `{:?}` can never print a scanned page: only how much
+// of one there is.
+impl std::fmt::Debug for TransferredImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransferredImage")
+            .field("bytes", &format_args!("<{} bytes>", self.bytes.len()))
+            .field("image", &self.image)
+            .field("info", &self.info)
+            .field("strips", &self.strips)
+            .finish()
+    }
 }
 
 /// Ask `S` for every pending image over `DAT_IMAGEMEMXFER`.
