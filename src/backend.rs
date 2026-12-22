@@ -618,6 +618,35 @@ impl ScannedPage {
     }
 }
 
+/// A request to stop an acquisition in progress.
+///
+/// Cloned freely; every clone is the same request. Hand one to
+/// [`ScannerBackend::acquire_cancellable`] and call [`Self::cancel`] from any
+/// thread. What cancelling achieves depends on the backend: WIA asks the
+/// driver to stop the transfer and the scan ends with
+/// [`ScanError::Cancelled`]; a backend that cannot stop ignores it.
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken(Arc<std::sync::atomic::AtomicBool>);
+
+impl CancelToken {
+    /// A token nobody has cancelled.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ask the acquisition holding this token to stop.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether [`Self::cancel`] has been called.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 /// Why an acquisition could not be completed.
 ///
 /// Variants exist per *operator-actionable* cause: a jam, an empty feeder and a
@@ -651,6 +680,11 @@ pub enum ScanError {
     /// The transport jammed.
     #[error("The document feeder jammed. Clear the feeder before scanning again.")]
     FeederJammed,
+
+    /// The acquisition was stopped because its [`CancelToken`] was cancelled.
+    /// Pages already delivered by that acquisition are not returned.
+    #[error("The scan was cancelled.")]
+    Cancelled,
 
     /// The scanner is known to the system but is not answering: asleep,
     /// switched off, unplugged, or off the network.
@@ -735,6 +769,19 @@ pub trait ScannerBackend {
     /// [`ScanError::FeederJammed`] when the transport stalled, or
     /// [`ScanError::Backend`] for any other backend-reported failure.
     fn acquire(&self, request: &ScanRequest) -> Result<Vec<ScannedPage>, ScanError>;
+
+    /// [`Self::acquire`], stoppable through `cancel`.
+    ///
+    /// The default ignores the token and runs to the end: a backend overrides
+    /// this only when it can really stop. One that does answers
+    /// [`ScanError::Cancelled`].
+    ///
+    /// # Errors
+    /// As [`Self::acquire`], plus [`ScanError::Cancelled`].
+    fn acquire_cancellable(&self, request: &ScanRequest, cancel: &CancelToken) -> Result<Vec<ScannedPage>, ScanError> {
+        let _ = cancel;
+        self.acquire(request)
+    }
 
     /// List every device and ask each what it can do — the "Find scanners"
     /// pass.

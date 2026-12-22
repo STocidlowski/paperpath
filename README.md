@@ -135,9 +135,11 @@ one it does, reporting the move.
 
 `paperpath::worker::ScanWorker` runs one audit or acquisition at a time on its
 own thread and is polled for the answer. A job can carry a deadline: when it
-passes, the worker answers `ScanError::TimedOut` and is free for the next job.
-The thread stuck in the driver is left behind, not stopped, so the
-application is unblocked even when the device is not.
+passes, or the job is abandoned, the worker stops waiting and asks the backend
+to stop. WIA does stop: on an Ambir nScan 690gt the driver ran the rest of the
+sheet out and the scanner answered again four seconds later. TWAIN and SANE do
+not act on a cancel yet, and no backend can reach a driver that has hung, so
+there the application is unblocked and the device may not be.
 
 ## What has actually been run on hardware
 
@@ -163,10 +165,10 @@ Known limits, none of them fixed by packaging this as a crate:
   names, so `Flatbed` and `ADF Duplex` can reach the same item.
 * **The SANE capability probe names no `--source`**, so it reads the default
   source's options. Unverified against a driver that narrows them per source.
-* **No backend can cancel a scan in progress.** SANE kills its `scanimage`
-  child after ten minutes; a WIA or TWAIN driver that hangs holds its thread.
-  `ScanWorker` gives the application a deadline and an abandon, which free the
-  application and leave that thread and possibly the device behind.
+* **Only WIA can cancel a scan in progress** (`acquire_cancellable`), and only
+  while its driver is still reporting progress. TWAIN and SANE run to their
+  own end; SANE kills its `scanimage` child after ten minutes. `ScanWorker`'s
+  deadline and abandon free the application either way.
 * **A SANE audit is sequential** and its device listing is the floor of every
   search: around ten seconds with four devices on the machine it was measured
   on. A probe already running when the audit budget is spent is let finish.

@@ -368,6 +368,10 @@ pub enum WiaError {
     #[error("the document feeder jammed — clear it before scanning again")]
     PaperJam,
 
+    /// The transfer was stopped at the caller's request.
+    #[error("the scan was cancelled")]
+    Cancelled,
+
     /// The scanner is busy with another job.
     #[error("the scanner is busy with another job")]
     Busy,
@@ -439,13 +443,29 @@ pub fn capabilities(device_id: &str) -> Result<WiaCapabilities, WiaError> {
 /// when the transport stalled, [`WiaError::DeviceOffline`] when the scanner is
 /// unreachable, or [`WiaError::Driver`] for anything else the driver reports.
 pub fn acquire(request: &WiaRequest) -> Result<Vec<WiaPage>, WiaError> {
+    acquire_cancellable(request, &crate::backend::CancelToken::new())
+}
+
+/// [`acquire`], stoppable: once `cancel` is cancelled, the driver is asked to
+/// stop the transfer (`IWiaTransfer::Cancel`) the next time it reports
+/// progress or asks for a page, and the call answers [`WiaError::Cancelled`].
+///
+/// A driver that is not reporting progress, because it has hung, is not
+/// reached by this.
+///
+/// # Errors
+/// As [`acquire`], plus [`WiaError::Cancelled`].
+pub fn acquire_cancellable(
+    request: &WiaRequest,
+    cancel: &crate::backend::CancelToken,
+) -> Result<Vec<WiaPage>, WiaError> {
     #[cfg(windows)]
     {
-        com::acquire(request)
+        com::acquire(request, cancel)
     }
     #[cfg(not(windows))]
     {
-        let _ = request;
+        let _ = (request, cancel);
         Err(WiaError::Unsupported)
     }
 }

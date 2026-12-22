@@ -78,7 +78,10 @@ use windows::{
             WiaItemTypeTransfer,
             WiaTransferParams,
         },
-        Foundation::E_OUTOFMEMORY,
+        Foundation::{
+            E_ABORT,
+            E_OUTOFMEMORY,
+        },
         System::{
             Com::{
                 CLSCTX_LOCAL_SERVER,
@@ -1031,17 +1034,60 @@ struct TransferSink {
     /// Streams handed out, in the order WIA asked for them, which is feed
     /// order — front side first on a duplex pass.
     streams: Arc<Mutex<PassStreams>>,
+    /// The caller's request to stop, looked at every time WIA calls back.
+    cancel: crate::backend::CancelToken,
+    /// The transfer this sink is serving, so a cancel can be passed on to it.
+    transfer: SinkTransfer,
+}
+
+/// The transfer a [`TransferSink`] belongs to.
+struct SinkTransfer(IWiaTransfer);
+
+// SAFETY: the interface is only ever called from `TransferSink`'s callbacks,
+// which WIA makes on the apartment thread that called `Download` and that
+// created the interface. It is never handed to another thread.
+unsafe impl Send for SinkTransfer {}
+// SAFETY: as above; nothing reaches it concurrently.
+unsafe impl Sync for SinkTransfer {}
+
+impl TransferSink_Impl {
+    /// When the caller has asked to stop: tell the driver, once per callback
+    /// it makes, and answer the callback with a failure so that it stops too.
+    fn stop_if_cancelled(&self) -> windows::core::Result<()> {
+        if !self.cancel.is_cancelled() {
+            return Ok(());
+        }
+        // SAFETY: called on the transfer's own thread, from inside its
+        // `Download`; `Cancel` exists for exactly this.
+        if let Err(err) = unsafe { self.transfer.0.Cancel() } {
+            log::debug!("wia: IWiaTransfer::Cancel answered {err}");
+        }
+        Err(windows::core::Error::from(E_ABORT))
+    }
 }
 
 impl IWiaTransferCallback_Impl for TransferSink_Impl {
-    fn TransferCallback(&self, _lflags: i32, _params: *const WiaTransferParams) -> windows::core::Result<()> {
-        // Progress only. Nothing is logged: the parameters carry byte counts
-        // and status, and a per-page log line during a multi-page scan is
-        // noise rather than diagnosis.
-        Ok(())
+    fn TransferCallback(&self, _lflags: i32, params: *const WiaTransferParams) -> windows::core::Result<()> {
+        // Progress only, and the one place a cancel can reach the driver. At
+        // trace level each call is logged with its message, percentage and
+        // byte count (never content), which is how often a given driver calls
+        // back, and so how promptly it can be cancelled, was measured.
+        if log::log_enabled!(log::Level::Trace) && !params.is_null() {
+            // SAFETY: WIA passes a valid structure for the length of the call;
+            // the null case is excluded above.
+            let progress = unsafe { &*params };
+            log::trace!(
+                "wia: callback message={} percent={} bytes={}",
+                progress.lMessage,
+                progress.lPercentComplete,
+                progress.ulTransferredBytes
+            );
+        }
+        self.stop_if_cancelled()
     }
 
     fn GetNextStream(&self, _lflags: i32, _item_name: &BSTR, _full_item_name: &BSTR) -> windows::core::Result<IStream> {
+        self.stop_if_cancelled()?;
         // SAFETY: `None` seeds an empty stream; the shell allocates it and the
         // returned interface owns it.
         let stream = unsafe { SHCreateMemStream(None) }.ok_or_else(|| windows::core::Error::from(E_OUTOFMEMORY))?;
@@ -1082,7 +1128,10 @@ fn stream_bytes(stream: &IStream) -> Result<Vec<u8>, WiaError> {
 }
 
 /// Run one acquisition.
-pub(crate) fn acquire(request: &crate::wia::WiaRequest) -> Result<Vec<crate::wia::WiaPage>, WiaError> {
+pub(crate) fn acquire(
+    request: &crate::wia::WiaRequest,
+    cancel: &crate::backend::CancelToken,
+) -> Result<Vec<crate::wia::WiaPage>, WiaError> {
     // Stage timings, logged at the end. Durations only — never content.
     // Device open in particular is where a WIA driver loads and talks to
     // the hardware, and it has been measured at several seconds on this
@@ -1185,7 +1234,7 @@ pub(crate) fn acquire(request: &crate::wia::WiaRequest) -> Result<Vec<crate::wia
         .saturating_sub(com_ms)
         .saturating_sub(open_ms);
     log::info!("wia: timing com_init={com_ms}ms device_open={open_ms}ms property_setup={setup_ms}ms");
-    let pages = collect_pages(&transfer, source, data_type == WIA_DATA_GRAYSCALE, readback_dpi);
+    let pages = collect_pages(&transfer, cancel, source, data_type == WIA_DATA_GRAYSCALE, readback_dpi);
     log::info!("wia: timing acquire_total={}ms", started.elapsed().as_millis());
     pages
 }
@@ -1196,6 +1245,7 @@ pub(crate) fn acquire(request: &crate::wia::WiaRequest) -> Result<Vec<crate::wia
 /// separate concerns; the loop is the part with the interesting behaviour.
 fn collect_pages(
     transfer: &IWiaTransfer,
+    cancel: &crate::backend::CancelToken,
     source: image::ImageFormat,
     want_gray: bool,
     readback_dpi: Option<u32>,
@@ -1210,6 +1260,8 @@ fn collect_pages(
         let streams = Arc::new(Mutex::new(PassStreams(Vec::new())));
         let sink: IWiaTransferCallback = TransferSink {
             streams: Arc::clone(&streams),
+            cancel: cancel.clone(),
+            transfer: SinkTransfer(transfer.clone()),
         }
         .into();
 
@@ -1226,6 +1278,10 @@ fn collect_pages(
         passes = passes.saturating_add(1);
         log::info!("wia: timing download pass {passes} = {pass_ms}ms");
         if let Err(err) = download {
+            if cancel.is_cancelled() {
+                log::info!("wia: transfer cancelled after {pass_ms}ms; the driver answered {err}");
+                return Err(WiaError::Cancelled);
+            }
             let failure = classify(&err);
             // An empty feeder is how a batch ends, not a fault — unless it
             // happened before anything was captured, which the caller needs

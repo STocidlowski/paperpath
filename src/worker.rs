@@ -29,25 +29,25 @@
 //!
 //! ## What a deadline does, and does not do
 //!
-//! When a job's deadline passes, or [`ScanWorker::abandon`] is called,
-//! [`ScanWorker::poll`] answers [`ScanError::TimedOut`] (or nothing, for an
-//! abandon) and the worker is free for the next job at once. The thread that
-//! was running the job is **left behind, not stopped**: this crate does not
-//! yet cancel a driver call in progress. (WIA has `IWiaTransfer::Cancel` and
-//! SANE's child process could be killed early; neither is wired to a deadline
-//! here, because neither has been tried on hardware.) If the abandoned call
-//! ever returns, its result is discarded.
+//! When a job's deadline passes, or [`ScanWorker::abandon`] is called, two
+//! things happen at once. The job's [`CancelToken`] is cancelled, which asks
+//! the backend to stop if it can ([`ScannerBackend::acquire_cancellable`]);
+//! and the worker stops waiting: [`ScanWorker::poll`] answers
+//! [`ScanError::TimedOut`] (or nothing, for an abandon) and the worker is free
+//! for the next job. The job's thread is not waited for; whatever it answers
+//! later is discarded.
 //!
-//! So the application is unblocked, but the device may not be:
+//! What happens to the scanner depends on the backend:
 //!
-//! * **WIA**: the abandoned transfer still holds the device, and a new scan on the same scanner
-//!   usually fails with the driver's "busy" until it lets go or the scanner is power-cycled.
-//! * **TWAIN**: the source manager is one per process and this crate serialises its jobs, so the
-//!   next TWAIN call, an audit's listing included, queues behind the abandoned one. Give every job
-//!   after an abandonment a deadline: with one it times out too, and without one it waits for as
-//!   long as the abandoned call does.
-//! * **SANE**: the `scanimage` child already has its own ten-minute limit and is killed when it
-//!   expires; a shorter deadline here abandons the wait, and the child lives until that limit.
+//! * **WIA** stops for real. Measured on an Ambir nScan 690gt at 600 dpi: the driver was told to
+//!   cancel at its first progress report, ran the rest of the sheet out at feed speed, and the
+//!   device answered a new request 4 seconds later. A scan started inside that window can meet the
+//!   driver's "busy". A driver that has hung makes no progress reports, so nothing reaches it: its
+//!   thread is left behind holding the device.
+//! * **TWAIN** and **SANE** do not act on the token yet. The acquisition runs on to its own end
+//!   (SANE's `scanimage` child is killed at ten minutes) on a thread nobody is waiting for. TWAIN's
+//!   source manager is one per process and this crate serialises its jobs, so the next TWAIN call,
+//!   an audit's listing included, queues behind it: give every job after an abandonment a deadline.
 //!
 //! One job runs at a time. The backend is built on the worker's thread for
 //! each job, which is what WIA's per-thread COM apartment needs.
@@ -68,6 +68,7 @@ use std::{
 use crate::backend::{
     AuditProgress,
     AuditedDevice,
+    CancelToken,
     ScanError,
     ScanRequest,
     ScannedPage,
@@ -105,6 +106,8 @@ struct Running {
     results: Receiver<Outcome>,
     started: Instant,
     deadline: Option<Duration>,
+    /// Cancelled when the job is given up on, for a backend that can stop.
+    cancel: CancelToken,
 }
 
 /// One background scanning job at a time, polled rather than waited on.
@@ -172,7 +175,7 @@ impl ScanWorker {
         // holds the old one and may go on writing to it.
         self.progress = AuditProgress::default();
         let progress = self.progress.clone();
-        self.spawn(JobKind::Audit, deadline, move |backend| {
+        self.spawn(JobKind::Audit, deadline, move |backend, _cancel| {
             Outcome::Audit(backend.audit_reporting(&|probed, listed| progress.record(probed, listed)))
         })
     }
@@ -185,8 +188,8 @@ impl ScanWorker {
     /// at 300 dpi is minutes of honest work. `None` waits for as long as the
     /// driver takes.
     pub fn start_acquire(&mut self, request: ScanRequest, deadline: Option<Duration>) -> bool {
-        self.spawn(JobKind::Acquire, deadline, move |backend| {
-            Outcome::Pages(backend.acquire(&request))
+        self.spawn(JobKind::Acquire, deadline, move |backend, cancel| {
+            Outcome::Pages(backend.acquire_cancellable(&request, cancel))
         })
     }
 
@@ -194,13 +197,15 @@ impl ScanWorker {
         &mut self,
         kind: JobKind,
         deadline: Option<Duration>,
-        job: impl FnOnce(&dyn ScannerBackend) -> Outcome + Send + 'static,
+        job: impl FnOnce(&dyn ScannerBackend, &CancelToken) -> Outcome + Send + 'static,
     ) -> bool {
         if self.running.is_some() {
             return false;
         }
         let factory = self.factory;
         let (sender, results) = mpsc::channel();
+        let cancel = CancelToken::new();
+        let job_cancel = cancel.clone();
         let spawned = thread::Builder::new()
             .name("paperpath-scan".to_owned())
             .spawn(move || {
@@ -208,7 +213,7 @@ impl ScanWorker {
                 let backend = factory();
                 // A send that fails means the job was abandoned and nobody is
                 // listening: its result is dropped with it.
-                let _ = sender.send(job(backend.as_ref()));
+                let _ = sender.send(job(backend.as_ref(), &job_cancel));
             });
         match spawned {
             Ok(_detached) => {
@@ -217,6 +222,7 @@ impl ScanWorker {
                     results,
                     started: Instant::now(),
                     deadline,
+                    cancel,
                 });
                 true
             }
@@ -256,9 +262,10 @@ impl ScanWorker {
                 }
                 let kind = running.kind;
                 log::warn!(
-                    "worker: a {kind:?} job passed its {}s deadline and was abandoned; its thread is left to finish",
+                    "worker: a {kind:?} job passed its {}s deadline; it was asked to stop and is no longer waited for",
                     limit.as_secs()
                 );
+                running.cancel.cancel();
                 self.running = None;
                 Some(failed(
                     kind,
@@ -275,11 +282,13 @@ impl ScanWorker {
     /// [`Self::poll`] will answer nothing for the job. Returns whether there
     /// was a job to give up on.
     ///
-    /// This does not stop the scanner. See the module docs.
+    /// Whether the scanner itself stops depends on the backend. See the module
+    /// docs.
     pub fn abandon(&mut self) -> bool {
         match self.running.take() {
             Some(running) => {
-                log::info!("worker: a {:?} job was abandoned by request", running.kind);
+                log::info!("worker: a {:?} job was abandoned by request and asked to stop", running.kind);
+                running.cancel.cancel();
                 true
             }
             None => false,
@@ -342,6 +351,42 @@ mod tests {
                 delivered_dpi: Some(request.resolution),
             }])
         }
+    }
+
+    /// A backend that can stop: its acquisition runs until it is cancelled.
+    struct Stoppable;
+
+    /// How many stoppable acquisitions ended because they were cancelled.
+    static STOPPED: AtomicUsize = AtomicUsize::new(0);
+
+    impl ScannerBackend for Stoppable {
+        fn list_devices(&self) -> Result<Vec<ScannerDevice>, ScanError> {
+            Ok(Vec::new())
+        }
+
+        fn capabilities(&self, _device: &str) -> Result<ScannerCapabilities, ScanError> {
+            Ok(ScannerCapabilities::default())
+        }
+
+        fn acquire(&self, request: &ScanRequest) -> Result<Vec<ScannedPage>, ScanError> {
+            self.acquire_cancellable(request, &CancelToken::new())
+        }
+
+        fn acquire_cancellable(&self, _request: &ScanRequest, cancel: &CancelToken) -> Result<Vec<ScannedPage>, ScanError> {
+            let started = Instant::now();
+            while !cancel.is_cancelled() && started.elapsed() < Duration::from_secs(5) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if cancel.is_cancelled() {
+                STOPPED.fetch_add(1, Ordering::SeqCst);
+                return Err(ScanError::Cancelled);
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    fn stoppable() -> Box<dyn ScannerBackend + Send + Sync> {
+        Box::new(Stoppable)
     }
 
     fn fake() -> Box<dyn ScannerBackend + Send + Sync> {
@@ -455,6 +500,29 @@ mod tests {
         thread::sleep(Duration::from_millis(250));
         assert!(worker.poll().is_none(), "the late result is dropped");
         ACQUIRE_MS.store(0, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_deadline_and_an_abandon_both_tell_a_backend_that_can_stop_to_stop() {
+        let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stopped_before = STOPPED.load(Ordering::SeqCst);
+        let mut worker = ScanWorker::new(stoppable);
+
+        assert!(worker.start_acquire(request("slow"), Some(Duration::from_millis(40))));
+        assert_eq!(
+            wait(&mut worker),
+            Some(Outcome::Pages(Err(ScanError::TimedOut { seconds: 0 }))),
+            "the worker reports the deadline, not the backend's later answer"
+        );
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(STOPPED.load(Ordering::SeqCst), stopped_before + 1, "the scan itself was stopped");
+
+        assert!(worker.start_acquire(request("given up"), None));
+        thread::sleep(Duration::from_millis(20));
+        assert!(worker.abandon());
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(STOPPED.load(Ordering::SeqCst), stopped_before + 2);
+        assert!(worker.poll().is_none());
     }
 
     #[test]

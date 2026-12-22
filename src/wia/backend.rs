@@ -16,6 +16,7 @@ use super::{
 use crate::backend::{
     AUDIT_DEADLINE,
     AuditedDevice,
+    CancelToken,
     ScanError,
     ScanRequest,
     ScannedPage,
@@ -43,6 +44,7 @@ fn map_error(err: &WiaError) -> ScanError {
         WiaError::PaperEmpty => ScanError::FeederEmpty,
         WiaError::PaperJam => ScanError::FeederJammed,
         WiaError::DeviceOffline => ScanError::Offline,
+        WiaError::Cancelled => ScanError::Cancelled,
         // No neutral equivalent; the message is carried so the operator still
         // reads the driver's own reason.
         other => ScanError::Backend {
@@ -106,6 +108,10 @@ impl ScannerBackend for WiaBackend {
     }
 
     fn acquire(&self, request: &ScanRequest) -> Result<Vec<ScannedPage>, ScanError> {
+        self.acquire_cancellable(request, &CancelToken::new())
+    }
+
+    fn acquire_cancellable(&self, request: &ScanRequest, cancel: &CancelToken) -> Result<Vec<ScannedPage>, ScanError> {
         let wia_request = WiaRequest {
             device_id: request.device.clone(),
             source: request.source.clone(),
@@ -113,7 +119,7 @@ impl ScannerBackend for WiaBackend {
             resolution: request.resolution,
         };
 
-        let pages = super::acquire(&wia_request).map_err(|err| map_error(&err))?;
+        let pages = super::acquire_cancellable(&wia_request, cancel).map_err(|err| map_error(&err))?;
 
         pages
             .into_iter()
