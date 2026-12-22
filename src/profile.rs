@@ -38,7 +38,8 @@ pub struct ProfileDefaults<'a> {
     pub resolution: u32,
     /// The only resolutions the application can use, when it has such a
     /// limit; empty for "whatever the device offers". A device offering none
-    /// of them seeds no resolution, and the profile stays incomplete.
+    /// of them, or reporting no list at all, seeds no resolution, and the
+    /// profile stays incomplete.
     pub allowed_resolutions: &'a [u32],
 }
 
@@ -60,18 +61,18 @@ impl ProfileDefaults<'static> {
 }
 
 /// The resolutions both `caps` and `defaults` allow. An empty device list
-/// means the driver did not say, so the application's own list stands.
+/// means the driver did not say, and then nothing is seeded: a resolution
+/// nobody reported is a guess, and a guess reaches the driver on loaded paper.
 fn seedable_resolutions(caps: &ScannerCapabilities, defaults: &ProfileDefaults<'_>) -> Vec<u32> {
-    match (caps.resolutions.is_empty(), defaults.allowed_resolutions.is_empty()) {
-        (_, true) => caps.resolutions.clone(),
-        (true, false) => defaults.allowed_resolutions.to_vec(),
-        (false, false) => defaults
-            .allowed_resolutions
-            .iter()
-            .copied()
-            .filter(|dpi| caps.resolutions.contains(dpi))
-            .collect(),
+    if defaults.allowed_resolutions.is_empty() {
+        return caps.resolutions.clone();
     }
+    defaults
+        .allowed_resolutions
+        .iter()
+        .copied()
+        .filter(|dpi| caps.resolutions.contains(dpi))
+        .collect()
 }
 
 /// One scanner and the options chosen for it.
@@ -358,10 +359,12 @@ mod tests {
         profile.seed_from(&caps(&["ADF Duplex"], &["Gray"], &[75, 150, 600]), &filing);
         assert_eq!(profile.resolution, None);
 
-        // The driver did not say: the application's list stands.
+        // The driver did not say: nothing is guessed, with a limit or without.
         let mut profile = ScanProfile::default();
         profile.seed_from(&caps(&["ADF Duplex"], &["Gray"], &[]), &filing);
-        assert_eq!(profile.resolution, Some(200));
+        assert_eq!(profile.resolution, None);
+        profile.seed_from(&caps(&["ADF Duplex"], &["Gray"], &[]), &ProfileDefaults::DOCUMENT);
+        assert_eq!(profile.resolution, None);
 
         // No limit, and 200 falls between 100 and 300: the tie rounds up.
         let mut profile = ScanProfile::default();
