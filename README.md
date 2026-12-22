@@ -99,7 +99,7 @@ about being young:
 
 | Backend | Devices | Notes |
 |---|---|---|
-| WIA | Epson ES-400, ES-500W; Brother MFC-L2820DW | Run against these. The transfer item is the first transferable one whatever source is named. |
+| WIA | Epson ES-400, ES-500W; Brother MFC-L2820DW, ADS-2700W; Ambir nScan 690gt | Run against these. The transfer item is the first transferable one whatever source is named. |
 | SANE (`scanimage`) | Epson ES-400 (`epsonds`), Brother MFC-L2820DW (`airscan`/`escl`) | Run against these on Debian-family Linux. Needs `sane-utils` on `PATH`. Capabilities are the default source's. Not a `libsane` binding. |
 | TWAIN | Ambir nScan 690gt, 64-bit data source, `TWAINDSM.dll` 2.1.4 | Enumerate, capabilities, and memory-transfer acquisition in Lineart, Gray, Color and one-pass duplex have run through the protocol layer. **The PNG encoding step and `TwainBackend` are new and have only been tested against synthetic pages.** Never run: the legacy `twain_32.dll`, any other device, the driver's own UI, jam and offline paths. |
 

@@ -7,8 +7,7 @@ license = "MIT OR Apache-2.0"
 readme = "README.md"
 keywords = ["scanner", "twain", "wia", "sane", "scanning"]
 categories = ["hardware-support", "multimedia::images", "os::windows-apis"]
-# Set before publishing:
-# repository = ""
+repository = "https://github.com/STocidlowski/paperpath"
 include = [
     "src/**/*.rs",
     "tests/**/*.rs",
