@@ -1,11 +1,11 @@
 //! Parser for the AAMVA record encoded in a driver's license PDF417 barcode.
 //!
-//! Takes the **raw decoded bytes** and yields the demographics someone would
+//! Takes the **decoded payload** and yields the demographics someone would
 //! otherwise retype: name, date of birth, address, license number. Reading
 //! them off the card instead of a keyboard removes a transcription step that
 //! silently produces wrong records.
 //!
-//! ## Raw bytes, never "human readable" text
+//! ## The delimiters must survive decoding
 //!
 //! AAMVA delimits its structure with control characters — `LF` (0x0A) between
 //! data elements, `RS` (0x1E) between records, `CR` (0x0D) terminating a
@@ -14,8 +14,10 @@
 //! collapses the whole record onto one line and destroys every field boundary.
 //! Measured against a real license: the payload decoded to 574 bytes with a
 //! valid header, and a naive element count over the HRI text found **zero**
-//! elements. So this parser takes `&[u8]`, and callers must hand it the raw
-//! payload — in `rxing`, the byte result rather than the text result.
+//! elements. So a caller must hand over a form that still has them. With `rxing`
+//! that is the text result: it keeps them, and the byte result is always empty
+//! for PDF417 (see [`super::barcode`]). The parser takes `&[u8]` so that either
+//! would do.
 //!
 //! ## Layout
 //!
@@ -31,23 +33,44 @@
 //! ```
 //!
 //! Each 10-byte designator is a 2-character subfile type plus a 4-digit offset
-//! and a 4-digit length. The `DL` (or `ID`) subfile holds the demographics as
-//! `LF`-separated `AAA<value>` elements.
+//! and a 4-digit length. The `DL` subfile (`ID` on an identity card, `EN` on an
+//! enhanced license) holds the demographics as `LF`-separated `AAA<value>`
+//! elements.
+//!
+//! The stated length is not used. It is wrong on real cards, and it cannot be right for the text
+//! form `rxing` hands over: a length counts the card's ISO 8859-1 bytes, and an accented letter is
+//! two bytes once it is UTF-8. A subfile runs to its segment terminator instead (`subfile_body`).
+//!
+//! ## Character set
+//!
+//! The standard (AAMVA 2020, D.6) encodes the symbol in ISO 8859-1, whose bytes are the code
+//! points of the same value. The payload may reach this parser as those bytes or, through `rxing`'s
+//! text form, already as UTF-8, so a value is read as UTF-8 when it is valid UTF-8 and as
+//! ISO 8859-1 otherwise.
 //!
 //! ## Advisory, never a direct write
 //!
-//! A parsed field is a suggestion for a person to confirm before it is used.
-//! Two consequences are visible in the code:
+//! Everything here is **advisory**. A parsed field is a suggestion for a person
+//! to confirm before it is used. Two consequences are visible in the code:
 //!
 //! * A missing or unparseable field is [`None`]. Nothing is inferred, defaulted, or approximated.
 //! * An **ambiguous date is discarded**, not guessed. See [`parse_date`].
+//! * The words `NONE` and `unavl`, which the standard (D.12.5) has issuers write where there is no
+//!   data, read as [`None`].
 //!
 //! Nothing in this module logs a field value; the whole payload is personal data.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    fmt,
+};
 
-use chrono::NaiveDate;
+use chrono::{
+    Datelike as _,
+    NaiveDate,
+};
 use thiserror::Error;
+
 
 /// Compliance indicator: the first byte of every AAMVA payload.
 const COMPLIANCE_INDICATOR: u8 = b'@';
@@ -59,6 +82,17 @@ const SEGMENT_TERMINATOR: u8 = 0x0D;
 const FILE_TYPE: &[u8] = b"ANSI ";
 /// Length of one subfile designator: type (2) + offset (4) + length (4).
 const DESIGNATOR_LEN: usize = 10;
+/// Length of a subfile type, e.g. `DL`.
+const SUBFILE_TYPE_LEN: usize = 2;
+/// The subfile types that hold a person's demographics: driver's license,
+/// identity card and enhanced driver's license (AAMVA 2020, D.12.4).
+const LICENSE_SUBFILES: [&str; 3] = ["DL", "ID", "EN"];
+/// Words the standard (AAMVA 2020, D.12.5) has issuers encode where a mandatory
+/// element has no data (`NONE`) or the data is not available (`unavl`).
+const PLACEHOLDERS: [&str; 2] = ["NONE", "unavl"];
+/// The earliest year a date on a card can credibly state. An older one is a
+/// misread, not somebody's birth date.
+const EARLIEST_YEAR: i32 = 1900;
 /// Length of a data element's code prefix.
 const CODE_LEN: usize = 3;
 
@@ -77,7 +111,7 @@ pub enum AamvaError {
     /// The header was present but its numeric fields did not parse.
     #[error("the AAMVA header is malformed")]
     MalformedHeader,
-    /// No `DL` or `ID` subfile was found.
+    /// No `DL`, `ID` or `EN` subfile was found.
     #[error("the record contains no license or identity-card subfile")]
     NoLicenseSubfile,
 }
@@ -87,7 +121,7 @@ pub enum AamvaError {
 /// This is the document's field, which an application may map to its own sex or gender field
 /// (administrative gender). It is **not** gender identity, which this codebase
 /// carries separately and which no identity document records.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DocumentSex {
     /// AAMVA `DBC` value `1`.
     Male,
@@ -95,6 +129,13 @@ pub enum DocumentSex {
     Female,
     /// AAMVA `DBC` value `9` — the document declines to state.
     NotSpecified,
+}
+
+impl fmt::Debug for DocumentSex {
+    /// Never the value: it was read off a person's license.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DocumentSex(<redacted>)")
+    }
 }
 
 /// A parsed AAMVA record.
@@ -107,36 +148,43 @@ pub struct AamvaRecord {
     pub issuer_id: String,
     /// AAMVA version the card was encoded against.
     pub version: u8,
-    /// Subfile type the demographics came from — `DL` or `ID`.
+    /// Subfile type the demographics came from — `DL`, `ID` or `EN`.
     pub subfile_type: String,
     /// Every data element found, keyed by its three-character code.
     elements: BTreeMap<String, String>,
 }
 
-// Written by hand so that `{:?}` can never print a person's name, birth date,
-// address or license number: only where the card is from and how much it held.
-impl std::fmt::Debug for AamvaRecord {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for AamvaRecord {
+    /// Which elements are present and how long each is, never a value: the
+    /// record is a whole driver's license.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let element_lengths: BTreeMap<&str, usize> = self
+            .elements
+            .iter()
+            .map(|(code, value)| (code.as_str(), value.chars().count()))
+            .collect();
         f.debug_struct("AamvaRecord")
-            .field("issuer_id", &self.issuer_id)
             .field("version", &self.version)
             .field("subfile_type", &self.subfile_type)
-            .field("elements", &format_args!("<{} elements>", self.elements.len()))
-            .finish()
+            .field("element_lengths", &element_lengths)
+            .finish_non_exhaustive()
     }
 }
 
 impl AamvaRecord {
-    /// Raw value of one element code, e.g. `DAQ`.
+    /// Value of one element code, e.g. `DAQ`, trimmed.
     ///
     /// Empty values are reported as [`None`]: several issuers pad unused
-    /// elements with spaces, and a blank string is not a value.
+    /// elements with spaces, and a blank string is not a value. So are the
+    /// placeholders `NONE` and `unavl`, which say that there is no value and
+    /// must not become a person's name.
     #[must_use]
     pub fn element(&self, code: &str) -> Option<&str> {
         self.elements
             .get(code)
             .map(|value| value.trim())
             .filter(|value| !value.is_empty())
+            .filter(|value| !PLACEHOLDERS.iter().any(|word| value.eq_ignore_ascii_case(word)))
     }
 
     /// Every element code present, for diagnostics.
@@ -172,18 +220,61 @@ impl AamvaRecord {
     }
 
     /// Middle name or names (`DAD`).
-    ///
-    /// `NONE` is a real value issuers write when the holder has no middle name,
-    /// and it must not become a person's middle name.
     #[must_use]
     pub fn middle_name(&self) -> Option<&str> {
-        self.element("DAD").filter(|value| !value.eq_ignore_ascii_case("NONE"))
+        self.element("DAD")
     }
 
     /// Name suffix (`DCU`), e.g. `JR`.
     #[must_use]
     pub fn name_suffix(&self) -> Option<&str> {
-        self.element("DCU").filter(|value| !value.eq_ignore_ascii_case("NONE"))
+        self.element("DCU")
+    }
+
+    /// Whether the family name was cut short to fit the card (`DDE`).
+    ///
+    /// [`None`] when the card does not say, or says it does not know. That is
+    /// not the same as a whole name, and must not be shown as one.
+    #[must_use]
+    pub fn family_name_truncated(&self) -> Option<bool> {
+        self.truncation_flag("DDE")
+    }
+
+    /// Whether the first name was cut short (`DDF`). [`None`] as for
+    /// [`Self::family_name_truncated`].
+    #[must_use]
+    pub fn given_name_truncated(&self) -> Option<bool> {
+        self.truncation_flag("DDF")
+    }
+
+    /// Whether the middle name was cut short (`DDG`). [`None`] as for
+    /// [`Self::family_name_truncated`].
+    #[must_use]
+    pub fn middle_name_truncated(&self) -> Option<bool> {
+        self.truncation_flag("DDG")
+    }
+
+    /// Whether the card says that at least one of its names was cut short.
+    ///
+    /// `false` means only that no flag says so, not that the names are whole.
+    #[must_use]
+    pub fn any_name_truncated(&self) -> bool {
+        [
+            self.family_name_truncated(),
+            self.given_name_truncated(),
+            self.middle_name_truncated(),
+        ]
+        .contains(&Some(true))
+    }
+
+    /// Read a truncation flag: `T` truncated, `N` not. `U` (unknown) and
+    /// anything else say nothing.
+    fn truncation_flag(&self, code: &str) -> Option<bool> {
+        match self.element(code)? {
+            "T" | "t" => Some(true),
+            "N" | "n" => Some(false),
+            _ => None,
+        }
     }
 
     /// License or identity-card number (`DAQ`).
@@ -219,12 +310,20 @@ impl AamvaRecord {
     /// Postal code (`DAK`).
     ///
     /// Issuers zero-pad this to nine characters even for a five-digit ZIP, so
-    /// a trailing `0000` is stripped rather than presented as a ZIP+4.
+    /// a trailing `0000` after five digits is stripped rather than presented
+    /// as a ZIP+4. Anything else is returned as the card states it, except a
+    /// code of nothing but zeros, which is filler throughout.
     #[must_use]
     pub fn postal_code(&self) -> Option<&str> {
         let raw = self.element("DAK")?;
-        raw.strip_suffix("0000")
-            .map_or(Some(raw), |base| if base.is_empty() { Some(raw) } else { Some(base) })
+        if raw.bytes().all(|byte| matches!(byte, b'0' | b'-')) {
+            return None;
+        }
+        let zip = raw
+            .strip_suffix("0000")
+            .map(|base| base.strip_suffix('-').unwrap_or(base))
+            .filter(|base| base.len() == 5 && base.bytes().all(|byte| byte.is_ascii_digit()));
+        Some(zip.unwrap_or(raw))
     }
 
     /// Issuing country (`DCG`), e.g. `USA` or `CAN`.
@@ -249,9 +348,24 @@ impl AamvaRecord {
     }
 
     /// Date of birth (`DBB`).
+    ///
+    /// A date after today is a misread and yields [`None`]. "Today" is read
+    /// from the system clock in UTC with a day's grace, so that a card is not
+    /// refused for being read east of Greenwich in the small hours; use
+    /// [`Self::date_of_birth_as_of`] to say what today is. Where there is no
+    /// clock (`wasm32`), no date is refused for being in the future.
     #[must_use]
     pub fn date_of_birth(&self) -> Option<NaiveDate> {
-        parse_date(self.element("DBB")?, self.country())
+        match today_with_grace() {
+            Some(today) => self.date_of_birth_as_of(today),
+            None => parse_date(self.element("DBB")?, self.country()),
+        }
+    }
+
+    /// [`Self::date_of_birth`] with today's date given.
+    #[must_use]
+    pub fn date_of_birth_as_of(&self, today: NaiveDate) -> Option<NaiveDate> {
+        parse_date(self.element("DBB")?, self.country()).filter(|date| *date <= today)
     }
 
     /// Document expiry date (`DBA`).
@@ -267,6 +381,26 @@ impl AamvaRecord {
     }
 }
 
+/// Tomorrow's date in UTC: the latest "today" anywhere on Earth is under a day
+/// ahead of it. [`None`] where the platform has no clock.
+fn today_with_grace() -> Option<NaiveDate> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        /// Days from 0001-01-01 (day 1) to 1970-01-01.
+        const UNIX_EPOCH_DAY: i64 = 719_163;
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        let days = i64::try_from(seconds / 86_400).ok()?;
+        NaiveDate::from_num_days_from_ce_opt(i32::try_from(days.checked_add(UNIX_EPOCH_DAY)?.checked_add(1)?).ok()?)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
 /// Parse an eight-digit AAMVA date.
 ///
 /// The standard specifies `MMDDCCYY` for the United States and `CCYYMMDD` for
@@ -277,6 +411,8 @@ impl AamvaRecord {
 /// [`None`].** A date of birth is identity-critical, and silently picking one
 /// of two defensible readings is worse than declining to read it — the operator
 /// can see the card.
+///
+/// A year before 1900 is a misread and also yields [`None`].
 #[must_use]
 pub fn parse_date(raw: &str, country: Option<&str>) -> Option<NaiveDate> {
     let digits = raw.trim();
@@ -294,12 +430,13 @@ pub fn parse_date(raw: &str, country: Option<&str>) -> Option<NaiveDate> {
         (month_day_year, year_month_day)
     };
 
-    match (preferred, fallback) {
+    let date = match (preferred, fallback) {
         // Both readings are valid and disagree: refuse rather than guess.
         (Some(first), Some(second)) if first != second => None,
         (Some(date), _) | (None, Some(date)) => Some(date),
         (None, None) => None,
-    }
+    };
+    date.filter(|date| date.year() >= EARLIEST_YEAR)
 }
 
 /// Read `len` ASCII digits at `offset` as a `usize`.
@@ -309,15 +446,23 @@ fn digits_at(payload: &[u8], offset: usize, len: usize) -> Option<usize> {
     std::str::from_utf8(slice).ok()?.trim().parse().ok()
 }
 
-/// Split one subfile body into its data elements.
+/// Decode one element value: UTF-8 when it is valid UTF-8, else ISO 8859-1, in
+/// which every byte is the code point of the same value. Never fails, so an
+/// accented name cannot be dropped for its encoding (see the module docs).
+fn decode_value(bytes: &[u8]) -> String {
+    std::str::from_utf8(bytes).map_or_else(|_| bytes.iter().copied().map(char::from).collect(), str::to_owned)
+}
+
+/// Split one subfile body, as [`subfile_body`] returns it, into its data
+/// elements: `LF`-separated `AAA<value>`.
 ///
-/// The body opens with a repeat of the two-character subfile type, then
-/// `LF`-separated `AAA<value>` elements, ending at the segment terminator.
+/// The first value stated for a code is kept. A body whose terminator was lost
+/// can run into a second subfile, whose elements must not replace this one's.
 fn parse_elements(body: &[u8]) -> BTreeMap<String, String> {
     let mut elements = BTreeMap::new();
 
     for chunk in body.split(|byte| *byte == ELEMENT_SEPARATOR) {
-        // Trim the segment terminator and any stray whitespace padding.
+        // A carriage return left at the end of an element is not part of it.
         let chunk: &[u8] = match chunk.split(|byte| *byte == SEGMENT_TERMINATOR).next() {
             Some(head) => head,
             None => continue,
@@ -328,39 +473,44 @@ fn parse_elements(body: &[u8]) -> BTreeMap<String, String> {
         let (Some(code), Some(value)) = (chunk.get(..CODE_LEN), chunk.get(CODE_LEN..)) else {
             continue;
         };
-        let (Ok(code), Ok(value)) = (std::str::from_utf8(code), std::str::from_utf8(value)) else {
+        let Ok(code) = std::str::from_utf8(code) else {
             continue;
         };
         if !code.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
             continue;
         }
-        elements.insert(code.to_owned(), value.trim().to_owned());
+        elements
+            .entry(code.to_owned())
+            .or_insert_with(|| decode_value(value).trim().to_owned());
     }
 
     elements
 }
 
-/// Locate a subfile body, preferring the designator's offset but falling back
-/// to a scan for the type marker.
+/// Find where a subfile's elements begin (just past its type marker),
+/// preferring the designator's offset but falling back to a scan for the marker.
 ///
 /// Issuer offset fields are known to be wrong on real cards — some count from
 /// the wrong origin, some are stale after a re-encode. When the offset does not
-/// land on the expected type marker, searching for it recovers the record
-/// rather than failing a scan the operator watched succeed.
-fn locate_subfile<'a>(
-    payload: &'a [u8],
+/// land on the expected type marker, or cannot be read at all, searching for it
+/// recovers the record rather than failing a scan the operator watched succeed.
+///
+/// `designator_end` is where the subfile's own designator ends. An offset
+/// before it could land on the designator, which opens with the same marker.
+fn locate_subfile(
+    payload: &[u8],
     subfile_type: &str,
-    offset: usize,
-    length: usize,
+    offset: Option<usize>,
+    designator_end: usize,
     search_from: usize,
-) -> Option<&'a [u8]> {
+) -> Option<usize> {
     let marker = subfile_type.as_bytes();
 
-    if let Some(end) = offset.checked_add(length)
-        && let Some(slice) = payload.get(offset..end.min(payload.len()))
-        && slice.starts_with(marker)
+    if let Some(offset) = offset
+        && offset >= designator_end
+        && payload.get(offset..).is_some_and(|rest| rest.starts_with(marker))
     {
-        return slice.get(marker.len()..);
+        return offset.checked_add(marker.len());
     }
 
     // Fallback: scan for the type marker, but only past the designator block.
@@ -368,9 +518,47 @@ fn locate_subfile<'a>(
     // scan from the start of the payload matches a designator rather than the
     // subfile and then parses its offset digits as a bogus data element.
     let region = payload.get(search_from..)?;
-    let start = region.windows(marker.len()).position(|window| window == marker)?;
-    let body_start = start.checked_add(marker.len())?;
-    region.get(body_start..)
+    let found = region.windows(marker.len()).position(|window| window == marker)?;
+    search_from.checked_add(found)?.checked_add(marker.len())
+}
+
+/// The nearest subfile that begins after `start`, going by the designators
+/// whose offset really lands on their own type marker.
+fn next_subfile(payload: &[u8], designators_start: usize, entry_count: usize, start: usize) -> Option<usize> {
+    (0..entry_count)
+        .filter_map(|index| {
+            let base = designators_start.checked_add(index.checked_mul(DESIGNATOR_LEN)?)?;
+            let type_end = base.checked_add(SUBFILE_TYPE_LEN)?;
+            let marker = payload.get(base..type_end)?;
+            let offset = digits_at(payload, type_end, 4)?;
+            (offset > start && payload.get(offset..)?.starts_with(marker)).then_some(offset)
+        })
+        .min()
+}
+
+/// The elements of the subfile whose first element is at `start`.
+///
+/// Ends at the segment terminator, or where the `next` subfile begins, or at
+/// the end of the data, whichever comes first. The designator's stated length
+/// is deliberately not consulted: a short one would cut off the last elements
+/// without a trace (see the module docs).
+///
+/// A `CR` directly before an `LF` is read as a line ending, not as the
+/// terminator: nothing separates elements once a subfile has ended.
+fn subfile_body(payload: &[u8], start: usize, next: Option<usize>) -> Option<&[u8]> {
+    let rest = payload.get(start..)?;
+    let bounded = next
+        .and_then(|next| next.checked_sub(start))
+        .and_then(|limit| rest.get(..limit))
+        .unwrap_or(rest);
+    let end = bounded
+        .iter()
+        .enumerate()
+        .position(|(index, byte)| {
+            *byte == SEGMENT_TERMINATOR && bounded.get(index.saturating_add(1)) != Some(&ELEMENT_SEPARATOR)
+        })
+        .unwrap_or(bounded.len());
+    bounded.get(..end)
 }
 
 /// Parse the raw PDF417 payload from a driver's license or identity card.
@@ -378,8 +566,8 @@ fn locate_subfile<'a>(
 /// # Errors
 /// [`AamvaError::TooShort`] or [`AamvaError::NotAamva`] when the bytes are not
 /// an AAMVA record, [`AamvaError::MalformedHeader`] when the header's numeric
-/// fields do not parse, and [`AamvaError::NoLicenseSubfile`] when no `DL` or
-/// `ID` subfile is present.
+/// fields do not parse, and [`AamvaError::NoLicenseSubfile`] when no `DL`, `ID`
+/// or `EN` subfile is present.
 pub fn parse(payload: &[u8]) -> Result<AamvaRecord, AamvaError> {
     // Header is 21 bytes for version >= 2; refuse anything that cannot hold one
     // designator beyond it.
@@ -422,7 +610,9 @@ pub fn parse(payload: &[u8]) -> Result<AamvaRecord, AamvaError> {
         else {
             break;
         };
-        let Some(type_end) = base.checked_add(2) else {
+        let (Some(type_end), Some(designator_end)) =
+            (base.checked_add(SUBFILE_TYPE_LEN), base.checked_add(DESIGNATOR_LEN))
+        else {
             break;
         };
         let Some(subfile_type) = payload
@@ -431,18 +621,16 @@ pub fn parse(payload: &[u8]) -> Result<AamvaRecord, AamvaError> {
         else {
             break;
         };
-        if subfile_type != "DL" && subfile_type != "ID" {
+        if !LICENSE_SUBFILES.contains(&subfile_type) {
             continue;
         }
 
-        let Some(offset) = digits_at(payload, type_end, 4) else {
+        let offset = digits_at(payload, type_end, 4);
+        let Some(start) = locate_subfile(payload, subfile_type, offset, designator_end, body_region_start) else {
             continue;
         };
-        let Some(length) = digits_at(payload, type_end.saturating_add(4), 4) else {
-            continue;
-        };
-
-        let Some(body) = locate_subfile(payload, subfile_type, offset, length, body_region_start) else {
+        let next = next_subfile(payload, designators_start, entry_count, start);
+        let Some(body) = subfile_body(payload, start, next) else {
             continue;
         };
         let elements = parse_elements(body);
@@ -628,6 +816,314 @@ mod tests {
             panic!("the fallback scan should recover the subfile");
         };
         assert_eq!(record.family_name(), Some("SAMPLE"));
+    }
+
+    /// Parse, or fail the test.
+    fn parsed(payload: &[u8]) -> AamvaRecord {
+        let Ok(record) = parse(payload) else {
+            panic!("the synthetic payload must parse");
+        };
+        record
+    }
+
+    /// Overwrite bytes in place, e.g. a designator's digits.
+    fn patch(payload: &mut [u8], at: usize, bytes: &[u8]) {
+        payload[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// Where the first designator's type, offset and length digits sit, and
+    /// where the body it points at begins.
+    const TYPE_AT: usize = 21;
+    const BODY_AT: usize = 31;
+    const OFFSET_AT: usize = 23;
+    const LENGTH_AT: usize = 27;
+
+    /// A record with a `DL` subfile and a second one of type `second`.
+    fn two_subfiles(dl: &str, second: &str, second_body: &str) -> Vec<u8> {
+        let header = "@\n\u{1e}\rANSI 636000090002";
+        let first_at = header.len() + 2 * DESIGNATOR_LEN;
+        let second_at = first_at + dl.len();
+        format!(
+            "{header}DL{first_at:04}{:04}{second}{second_at:04}{:04}{dl}{second_body}",
+            dl.len(),
+            second_body.len()
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn an_enhanced_license_reads_like_any_other() {
+        let mut enhanced = sample();
+        patch(&mut enhanced, TYPE_AT, b"EN");
+        patch(&mut enhanced, BODY_AT, b"EN");
+        let mut misplaced = enhanced.clone();
+        patch(&mut misplaced, OFFSET_AT, b"9999");
+        for payload in [enhanced, misplaced] {
+            let record = parsed(&payload);
+            assert_eq!(record.subfile_type, "EN");
+            assert_eq!(record.family_name(), Some("SAMPLE"));
+            assert_eq!(record.document_number(), Some("T64235789"));
+            assert_eq!(record.element_codes(), parsed(&sample()).element_codes());
+        }
+
+        // A type that holds no demographics is still refused.
+        let mut other = sample();
+        patch(&mut other, TYPE_AT, b"ZN");
+        patch(&mut other, BODY_AT, b"ZN");
+        assert_eq!(parse(&other), Err(AamvaError::NoLicenseSubfile));
+    }
+
+    #[test]
+    fn a_truncation_flag_is_read_and_never_assumed() {
+        for (stated, read) in [
+            ("T", Some(true)),
+            ("N", Some(false)),
+            ("U", None),
+            ("X", None),
+            (" ", None),
+        ] {
+            let family = parsed(&synthetic(&[("DCS", "SAMPLE"), ("DDE", stated)], None));
+            assert_eq!(family.family_name_truncated(), read, "{stated}");
+            assert_eq!(family.given_name_truncated(), None, "only the family name was flagged");
+            assert_eq!(family.any_name_truncated(), read == Some(true), "{stated}");
+
+            let first = parsed(&synthetic(&[("DCS", "SAMPLE"), ("DDF", stated)], None));
+            assert_eq!(first.given_name_truncated(), read, "{stated}");
+            assert_eq!(first.any_name_truncated(), read == Some(true), "{stated}");
+
+            let middle = parsed(&synthetic(&[("DCS", "SAMPLE"), ("DDG", stated)], None));
+            assert_eq!(middle.middle_name_truncated(), read, "{stated}");
+            assert_eq!(middle.any_name_truncated(), read == Some(true), "{stated}");
+        }
+        // One truncated name is enough, whatever the others say.
+        let mixed = parsed(&synthetic(&[("DDE", "N"), ("DDF", "U"), ("DDG", "T")], None));
+        assert!(mixed.any_name_truncated());
+    }
+
+    #[test]
+    fn an_accented_name_reads_from_either_encoding() {
+        // The card's own encoding: one ISO 8859-1 byte per letter.
+        let mut latin = synthetic(&[("DCS", "L#VESQUE"), ("DAC", "ALEX")], None);
+        for byte in &mut latin {
+            if *byte == b'#' {
+                *byte = 0xC9;
+            }
+        }
+        let record = parsed(&latin);
+        assert_eq!(record.family_name(), Some("L\u{c9}VESQUE"));
+        assert_eq!(record.given_name(), Some("ALEX"));
+
+        // And as `rxing`'s text form hands it over, already UTF-8.
+        let utf8 = synthetic(&[("DCS", "L\u{c9}VESQUE"), ("DAC", "ALEX")], None);
+        assert_eq!(parsed(&utf8).family_name(), Some("L\u{c9}VESQUE"));
+    }
+
+    #[test]
+    fn a_short_stated_length_loses_no_element() {
+        let whole = parsed(&sample());
+        for length in [b"0000", b"0002", b"0010", b"0040"] {
+            let mut payload = sample();
+            patch(&mut payload, LENGTH_AT, length);
+            let record = parsed(&payload);
+            assert!(record == whole, "stated length {length:?}");
+            assert_eq!(record.document_number(), Some("T64235789"));
+            assert_eq!(record.country(), Some("USA"));
+        }
+    }
+
+    #[test]
+    fn an_overlong_or_unreadable_length_does_not_run_into_the_next_subfile() {
+        let dl = "DLDCSSAMPLE\nDAQT64235789\n\r";
+        for length in [b"9999", b"0060", b"00?0"] {
+            let mut payload = two_subfiles(dl, "ZN", "ZNZNAONE\nZNBTWO\n\r");
+            patch(&mut payload, LENGTH_AT, length);
+            let record = parsed(&payload);
+            assert_eq!(record.element_codes(), ["DAQ", "DCS"], "stated length {length:?}");
+            assert_eq!(record.document_number(), Some("T64235789"));
+        }
+    }
+
+    #[test]
+    fn a_missing_terminator_ends_at_the_next_subfile() {
+        // No separator either, so only the next designator says where the
+        // country ends.
+        let payload = two_subfiles("DLDCSSAMPLE\nDCGUSA", "ZN", "ZNZNAONE\nZNBTWO\n\r");
+        let record = parsed(&payload);
+        assert_eq!(record.country(), Some("USA"));
+        assert_eq!(record.element_codes(), ["DCG", "DCS"]);
+    }
+
+    #[test]
+    fn a_later_subfile_never_replaces_the_first_ones_values() {
+        // The terminator is lost and so is the second designator's offset, so
+        // the body runs on into the second subfile.
+        let mut payload = two_subfiles("DLDCSSAMPLE\nDACALEX\n", "ID", "IDDAQX1\nDCSOTHER\n\r");
+        patch(&mut payload, OFFSET_AT + DESIGNATOR_LEN, b"9999");
+        let record = parsed(&payload);
+        assert_eq!(record.family_name(), Some("SAMPLE"));
+        assert_eq!(record.given_name(), Some("ALEX"));
+    }
+
+    #[test]
+    fn carriage_returns_before_the_separator_do_not_end_the_subfile() {
+        let record = parsed(&synthetic(&[("DCS", "SAMPLE\r"), ("DAC", "ALEX\r")], None));
+        assert_eq!(record.family_name(), Some("SAMPLE"));
+        assert_eq!(record.given_name(), Some("ALEX"));
+    }
+
+    #[test]
+    fn an_offset_that_lands_on_the_designator_or_is_unreadable_is_not_believed() {
+        // 21 is where the designator itself starts, and it opens with `DL` too.
+        for offset in [b"0021", b"00?1"] {
+            let mut payload = sample();
+            patch(&mut payload, OFFSET_AT, offset);
+            assert_eq!(parsed(&payload).family_name(), Some("SAMPLE"), "{offset:?}");
+        }
+    }
+
+    #[test]
+    fn the_standards_placeholders_read_as_absent() {
+        let record = parsed(&synthetic(
+            &[
+                ("DCS", "SAMPLE"),
+                ("DAC", "NONE"),
+                ("DAD", "unavl"),
+                ("DCU", "NONE"),
+                ("DAH", "none"),
+                ("DAI", "UNAVL"),
+                ("DBB", "unavl"),
+                ("DBC", "NONE"),
+            ],
+            None,
+        ));
+        assert_eq!(record.family_name(), Some("SAMPLE"));
+        assert_eq!(record.given_name(), None);
+        assert_eq!(record.middle_name(), None);
+        assert_eq!(record.name_suffix(), None);
+        assert_eq!(record.address_line2(), None);
+        assert_eq!(record.city(), None);
+        assert_eq!(record.date_of_birth(), None);
+        assert!(record.sex().is_none());
+    }
+
+    #[test]
+    fn an_unstated_field_is_never_given_a_value() {
+        let record = parsed(&synthetic(&[("DCF", "X1")], None));
+        for value in [
+            record.family_name(),
+            record.given_name(),
+            record.middle_name(),
+            record.name_suffix(),
+            record.document_number(),
+            record.address_line1(),
+            record.address_line2(),
+            record.city(),
+            record.jurisdiction(),
+            record.postal_code(),
+            record.country(),
+        ] {
+            assert_eq!(value, None);
+        }
+        for flag in [
+            record.family_name_truncated(),
+            record.given_name_truncated(),
+            record.middle_name_truncated(),
+        ] {
+            assert_eq!(flag, None);
+        }
+        assert!(record.sex().is_none());
+        assert_eq!(record.date_of_birth(), None);
+        assert_eq!(record.expiry_date(), None);
+        assert_eq!(record.issue_date(), None);
+    }
+
+    #[test]
+    fn only_zip_filler_is_stripped_from_a_postal_code() {
+        for (stated, read) in [
+            ("120010000", Some("12001")),
+            ("12001-0000", Some("12001")),
+            ("120011234", Some("120011234")),
+            ("12001", Some("12001")),
+            ("10000", Some("10000")),
+            ("K1A 0B1", Some("K1A 0B1")),
+            ("000000000", None),
+        ] {
+            let record = parsed(&synthetic(&[("DAK", stated)], None));
+            assert_eq!(record.postal_code(), read, "{stated}");
+        }
+    }
+
+    #[test]
+    fn a_birth_date_in_the_future_is_refused() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        for (stated, read) in [
+            ("12292026", Some(today)),
+            ("12302026", None),
+            ("01312080", None),
+            ("01311980", NaiveDate::from_ymd_opt(1980, 1, 31)),
+        ] {
+            let record = parsed(&synthetic(&[("DBB", stated)], Some("USA")));
+            assert_eq!(record.date_of_birth_as_of(today), read, "{stated}");
+        }
+        // The public accessor asks the clock.
+        let future = parsed(&synthetic(&[("DBB", "01319980")], Some("USA")));
+        assert_eq!(future.date_of_birth(), None);
+        // An expiry date is meant to be in the future.
+        assert_eq!(
+            parsed(&synthetic(&[("DBA", "01312080")], Some("USA"))).expiry_date(),
+            NaiveDate::from_ymd_opt(2080, 1, 31)
+        );
+    }
+
+    #[test]
+    fn a_date_before_1900_is_refused() {
+        assert_eq!(parse_date("01310001", Some("USA")), None);
+        assert_eq!(parse_date("12311899", Some("USA")), None);
+        assert_eq!(parse_date("01011900", Some("USA")), NaiveDate::from_ymd_opt(1900, 1, 1));
+    }
+
+    #[test]
+    fn debug_prints_no_license_value() {
+        let small = parsed(&synthetic(&[("DCS", "SAMPLE"), ("DBC", "2")], None));
+        assert_eq!(
+            format!("{small:?}"),
+            r#"AamvaRecord { version: 9, subfile_type: "DL", element_lengths: {"DBC": 1, "DCS": 6}, .. }"#
+        );
+
+        let record = parsed(&sample());
+        for text in [format!("{record:?}"), format!("{record:#?}")] {
+            // The one-digit sex code is covered by the exact text above.
+            for value in record.elements.values().filter(|value| value.len() > 1) {
+                assert!(!text.contains(value.as_str()), "a value leaked");
+            }
+            assert!(!text.contains("636000"), "the issuer leaked");
+        }
+        assert_eq!(format!("{:?}", record.sex()), "Some(DocumentSex(<redacted>))");
+    }
+
+    #[test]
+    fn a_damaged_payload_never_panics() {
+        let read_everything = |payload: &[u8]| {
+            if let Ok(record) = parse(payload) {
+                let _debug = format!("{record:?}");
+                let _text = (record.postal_code(), record.middle_name(), record.name_suffix());
+                let _dates = (record.date_of_birth(), record.expiry_date(), record.issue_date());
+                let _sex = record.sex();
+            }
+        };
+        let whole = sample();
+        for end in 0..=whole.len() {
+            read_everything(&whole[..end]);
+        }
+        for at in 0..whole.len() {
+            for byte in [0x00, 0x0A, 0x0D, b'9', 0xC9, 0xFF] {
+                let mut damaged = whole.clone();
+                damaged[at] = byte;
+                read_everything(&damaged);
+            }
+        }
+        // Not ASCII digits, but digits to a careless check.
+        assert_eq!(parse_date("\u{661}\u{662}\u{663}\u{664}", None), None);
     }
 
     #[test]

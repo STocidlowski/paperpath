@@ -1,7 +1,7 @@
 //! PDF417 decoding for identity documents, feeding [`super::aamva`].
 //!
 //! Bridges a scanned page to a parsed license record: locate the PDF417
-//! symbol, pull its payload out, and hand the **bytes** to the AAMVA parser.
+//! symbol, pull its payload out, and hand it to the AAMVA parser.
 //!
 //! ## The pipeline is measured, not guessed
 //!
@@ -26,14 +26,27 @@
 //! original only if that misses — the opposite of the intuitive ordering, and
 //! the reason it is spelled out here.
 //!
-//! ## Raw bytes before text
+//! ## The text form is what gets parsed
 //!
-//! AAMVA delimits its fields with `LF`, `RS` and `CR`. A decoder's text form
-//! can normalise or drop those, which silently collapses the record into one
-//! unparseable line. [`Pdf417Payload`] therefore keeps both representations and
-//! [`Pdf417Payload::to_aamva`] tries the raw bytes first, falling back to the
-//! text only when the raw form carries no valid header. The AAMVA header check
-//! is what arbitrates, so no guessing is involved.
+//! AAMVA delimits its fields with `LF`, `RS` and `CR`, and a decoder that
+//! normalised or dropped those would collapse the record into one unparseable
+//! line. `rxing`'s PDF417 text keeps them, which
+//! `the_control_characters_survive_a_full_encode_decode_round_trip` pins.
+//!
+//! It is also all there is. In the locked `rxing` 0.9.2 the PDF417
+//! `decoded_bit_stream_parser` builds its result with an empty raw-byte buffer
+//! for every symbol, and the reader passes that on, so [`Pdf417Payload::raw`]
+//! is always empty today and [`Pdf417Payload::to_aamva`] always parses
+//! [`Pdf417Payload::text`]. That text is already UTF-8: `rxing` reads the
+//! symbol's bytes as ISO 8859-1 unless the symbol names another encoding.
+//!
+//! The raw form is kept for a release that fills it in. [`Pdf417Payload::to_aamva`]
+//! would then try it first, with nothing to change here: payload bytes would be
+//! parsed in the card's own encoding, which [`super::aamva`] also reads, and
+//! anything else (undecoded codewords, say) would fail the AAMVA header check
+//! and leave the text to be parsed as now. The round-trip test asserts that the
+//! raw form is empty, so an upgrade that changes this fails there and these
+//! notes get corrected.
 //!
 //! ## Cost
 //!
@@ -43,6 +56,8 @@
 //! `system-deps` and downgrades this workspace's `tiff` and `zune-jpeg`. The
 //! luminance buffer is built here instead, from the grayscale conversion this
 //! module already needed.
+
+use std::fmt;
 
 use image::DynamicImage;
 use rxing::{
@@ -89,23 +104,25 @@ pub enum BarcodeError {
 
 /// Both representations of a decoded PDF417 payload.
 ///
-/// Kept together because which one is usable depends on how the decoder handled
-/// the control characters, and only an AAMVA header check can tell.
+/// Kept together because which one is usable depends on the decoder, and only an
+/// AAMVA header check can tell. With `rxing` 0.9.2 it is always the text: see the
+/// module docs.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Pdf417Payload {
     /// The decoder's text rendering of the payload.
     pub text: String,
-    /// The decoder's raw byte output, when it produced any.
+    /// The decoder's raw byte output, when it produced any. `rxing` 0.9.2 never
+    /// does for PDF417.
     pub raw: Vec<u8>,
 }
 
-// Written by hand: a license payload is a person's identity, so `{:?}` prints
-// how long it is and nothing of what it says.
-impl std::fmt::Debug for Pdf417Payload {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Pdf417Payload {
+    /// How much was decoded, never any of it: the payload is a whole driver's
+    /// license.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Pdf417Payload")
-            .field("text", &format_args!("<{} chars>", self.text.chars().count()))
-            .field("raw", &format_args!("<{} bytes>", self.raw.len()))
+            .field("text_chars", &self.text.chars().count())
+            .field("raw_bytes", &self.raw.len())
             .finish()
     }
 }
@@ -113,9 +130,9 @@ impl std::fmt::Debug for Pdf417Payload {
 impl Pdf417Payload {
     /// Interpret the payload as an AAMVA record.
     ///
-    /// Tries the raw bytes first, then the text. The AAMVA header validation
-    /// decides which representation survived intact, so this is a check rather
-    /// than a preference.
+    /// Tries the raw bytes when there are any, then the text. The AAMVA header
+    /// validation decides whether the raw form is usable. Today there never are
+    /// any, so the text is what is parsed (see the module docs).
     ///
     /// # Errors
     /// [`BarcodeError::NotLicense`] when neither representation carries a valid
@@ -349,15 +366,33 @@ mod tests {
         let (width, height) = (luma.width(), luma.height());
         let (decoded, _) = decode_pdf417_oriented(luma.into_raw(), width, height).expect("the symbol must decode");
 
-        let usable = if aamva::parse(&decoded.raw).is_ok() {
-            decoded.raw.clone()
-        } else {
-            decoded.text.as_bytes().to_vec()
-        };
         assert!(
-            usable.contains(&0x0A),
-            "the element separator (LF) must survive decoding"
+            decoded.raw.is_empty(),
+            "rxing now returns raw bytes for PDF417: correct the module docs"
         );
+        assert!(decoded.text == payload, "every delimiter must survive decoding");
+    }
+
+    #[test]
+    fn debug_of_a_payload_prints_no_license_value() {
+        let text = synthetic_license();
+        let payload = Pdf417Payload {
+            raw: text.clone().into_bytes(),
+            text,
+        };
+        assert_eq!(
+            format!("{payload:?}"),
+            format!(
+                "Pdf417Payload {{ text_chars: {}, raw_bytes: {} }}",
+                payload.text.chars().count(),
+                payload.raw.len()
+            )
+        );
+        let pretty = format!("{payload:#?}");
+        for value in ["SAMPLE", "ALEX", "RIVER", "01311980", "EXAMPLE", "SPRINGFIELD", "T64235789", "ANSI"] {
+            assert!(payload.text.contains(value), "the fixture carries {value}");
+            assert!(!pretty.contains(value), "{value} leaked");
+        }
     }
 
     #[test]
