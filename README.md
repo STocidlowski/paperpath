@@ -60,13 +60,37 @@ driver works. A device name belongs to the backend that listed it.
   requested mode or resolution to one the device accepts.
 * **No scan area.** `ScanRequest` has no geometry on purpose: shortening the
   scan length below the media jams rigid cards in sheet-fed scanners. Crop
-  afterwards.
+  afterwards with `image_ops` (below).
 * **Pages are not `Serialize`** and nothing here writes them to disk, with one
   exception: `scanimage` can only deliver a duplex batch as files, so the SANE
   backend uses a scratch directory on a memory-backed filesystem (`/dev/shm`),
   checks that it really is one, and removes it on every path.
 * **`unsafe` lives here** (COM for WIA, a DLL entry point for TWAIN) so that
   an application can keep `unsafe_code = "deny"`.
+
+## Tidying a page
+
+A sheet-fed scanner pads a short sheet out to its full scan length, and pages
+go in crooked or upside down. `paperpath::image_ops` fixes that after capture:
+
+```rust,no_run
+use paperpath::image_ops::{Tidy, tidy_page};
+# let page: paperpath::ScannedPage = todo!();
+let png = tidy_page(&page.bytes, page.delivered_dpi, &Tidy {
+    deskew: true,           // straighten a measured skew
+    rotate_degrees: 180.0,  // then turn it, clockwise, by any angle
+    ..Tidy::default()       // crop to the document, measuring the backing
+})?;
+# Ok::<(), paperpath::image_ops::ImageOpError>(())
+```
+
+The pieces are public too: `crop_to_document`, `rotate` (lossless quarter
+turns), `rotate_degrees` (any angle), `estimate_skew`, `deskew_document` and
+`estimate_orientation`. By default the crop measures the scanner's backing from the frame's own side
+edges, whatever colour it is, boxes the sheet that stands out from it, and
+drops the flat-coloured rows a driver pads a short sheet with. `Background`
+also has `Light` (trim to what is not white) and `Dark` (a light document on
+black) for when you know the scanner and want that rule only.
 
 ## What has actually been run on hardware
 

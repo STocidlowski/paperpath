@@ -1,8 +1,12 @@
 #![doc = include_str!("../README.md")]
 #![cfg_attr(docsrs, feature(doc_cfg))]
+// The image code explains itself against its private tuning constants.
+#![allow(rustdoc::private_intra_doc_links)]
 
 pub mod backend;
 pub mod dpi;
+pub mod image_ops;
+mod orientation;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sane;
 // The generated TWAIN structure layouts (and their compile-time size checks)

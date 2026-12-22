@@ -111,20 +111,7 @@ use serde::{
 };
 use thiserror::Error;
 
-/// What a capture shows where there is no document: the scanner's backing.
-///
-/// A property of the **scanner**. A white-backed page printed dark to its
-/// edges and a card on a black backing can be the same pixels, so code that
-/// trims or deskews a page should be told this rather than guess it. See
-/// [`backing_of`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Background {
-    /// White, or near it: content is whatever is darker.
-    #[default]
-    Light,
-    /// Black, or near it: the document is whatever is lighter.
-    Dark,
-}
+pub use crate::image_ops::Background;
 
 /// A scanner the backend can address.
 ///
