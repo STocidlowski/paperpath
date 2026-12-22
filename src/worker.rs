@@ -58,6 +58,9 @@
 //! so the next TWAIN call, an audit's listing included, queues behind the
 //! abandoned one. Give every job after an abandonment a deadline.
 //!
+//! On `wasm32` there are no threads: the module compiles, and every job
+//! reports that it could not start.
+//!
 //! One job runs at a time. The backend is built on the worker's thread for
 //! each job, which is what WIA's per-thread COM apartment needs.
 
@@ -212,6 +215,13 @@ impl<T> std::fmt::Debug for ScanWorker<T> {
 /// [`crate::default_backend`], as a [`BackendFactory`].
 fn default_backend() -> Box<dyn ScannerBackend> {
     crate::default_backend()
+}
+
+impl<T: Send + 'static> Default for ScanWorker<T> {
+    /// [`Self::with_default_backend`].
+    fn default() -> Self {
+        Self::with_default_backend()
+    }
 }
 
 impl<T: Send + 'static> ScanWorker<T> {
