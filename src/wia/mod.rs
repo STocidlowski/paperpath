@@ -534,7 +534,7 @@ mod tests {
         // The ES-500W's `Auto` item: no shape flag and an empty variant. The
         // honest reading is "unknown", so the caller falls back rather than
         // offering an empty picker.
-        assert_eq!(resolutions_from_attribute(PropertyShape::Plain, &[]), Vec::new());
+        assert_eq!(resolutions_from_attribute(PropertyShape::Plain, &[]), Vec::<u32>::new());
         // A list carrying only its count and nominal is equally empty.
         assert_eq!(resolutions_from_attribute(PropertyShape::List, &[0, 300]), Vec::new());
         // A flag mask is a bitmask over meanings, not a value set.
@@ -577,7 +577,7 @@ mod tests {
         // Too short to be a range at all.
         assert_eq!(
             resolutions_from_attribute(PropertyShape::Range, &[100, 300]),
-            Vec::new()
+            Vec::<u32>::new()
         );
     }
 
