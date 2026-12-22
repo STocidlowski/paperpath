@@ -449,7 +449,7 @@ pub(crate) fn list_devices() -> Result<Vec<WiaDevice>, WiaError> {
     // SAFETY: `flags` is a documented enumeration constant and the returned
     // enumerator is owned by us.
     let enumerator =
-        unsafe { manager.EnumDeviceInfo(flags) }.map_err(|err| WiaError::Driver { detail: err.message() })?;
+        unsafe { manager.EnumDeviceInfo(flags) }.map_err(|err| driver_error(&err))?;
 
     let mut devices = Vec::new();
     loop {
@@ -495,7 +495,7 @@ fn open_device(device_id: &str) -> Result<IWiaItem2, WiaError> {
         if err.code().0 == WIA_ERROR_OFFLINE {
             WiaError::DeviceOffline
         } else {
-            WiaError::Driver { detail: err.message() }
+            driver_error(&err)
         }
     })
 }
@@ -507,7 +507,7 @@ pub(crate) fn capabilities(device_id: &str) -> Result<WiaCapabilities, WiaError>
 
     let storage: IWiaPropertyStorage = device
         .cast()
-        .map_err(|err| WiaError::Driver { detail: err.message() })?;
+        .map_err(|err| driver_error(&err))?;
 
     // Paper sources are derived from the handling bitmask rather than named by
     // the device, so the strings are ours — chosen to match the vocabulary the
@@ -666,18 +666,23 @@ fn classify(err: &windows::core::Error) -> WiaError {
         WIA_ERROR_PAPER_JAM => WiaError::PaperJam,
         WIA_ERROR_OFFLINE => WiaError::DeviceOffline,
         WIA_ERROR_BUSY => WiaError::Busy,
-        // The code goes with the message: some drivers answer with a code
-        // Windows has no text for, and an empty sentence helps nobody.
-        code => {
-            let message = err.message();
-            WiaError::Driver {
-                detail: if message.trim().is_empty() {
-                    format!("code {code:#010X}")
-                } else {
-                    format!("{message} (code {code:#010X})")
-                },
-            }
-        }
+        _ => driver_error(err),
+    }
+}
+
+/// A driver failure with no better name, as text that always says something.
+///
+/// The code goes with the message: some drivers answer with a code Windows
+/// has no text for, and "the scanner driver reported an error:" followed by
+/// nothing helps nobody.
+fn driver_error(err: &windows::core::Error) -> WiaError {
+    let (code, message) = (err.code().0, err.message());
+    WiaError::Driver {
+        detail: if message.trim().is_empty() {
+            format!("code {code:#010X}")
+        } else {
+            format!("{message} (code {code:#010X})")
+        },
     }
 }
 
