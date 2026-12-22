@@ -45,9 +45,16 @@ use crate::{
 pub const INK_LEVEL: u8 = 200;
 
 /// A page with less than this share of its samples printed is probably a
-/// blank side. Measured on duplex office scans: blank backs read well under
-/// one percent and the sparsest real pages (a signature, a short note) over
-/// three.
+/// blank side.
+///
+/// From one measured duplex pass over two one-sided pages on a white-backed
+/// scanner: the printed fronts read 8.36% and 13.38%, the blank backs 0.86%
+/// and 1.20%. Two percent sits above both blanks and far below the lighter
+/// front. A blank page is never at zero: dust, the shadow where the sheet
+/// stops short of the scan window, and sensor noise all read as a fraction of
+/// a percent of print. On a black-backed scanner the share is that of the
+/// document's most densely printed part and this threshold is applied
+/// unchanged; no blank side from one has been measured.
 pub const BLANK_INK_FRACTION: f32 = 0.02;
 
 /// What [`ink_fraction`] reports for a page on a black backing that cannot be
@@ -66,7 +73,7 @@ const INK_SAMPLE_STEP: usize = 4;
 pub const DEFAULT_THUMBNAIL_EDGE: u32 = 220;
 
 /// Longest edge of a card's picture unless [`CaptureOptions`] says another.
-pub const DEFAULT_PHOTO_EDGE: u32 = 600;
+pub const DEFAULT_PHOTO_EDGE: u32 = 640;
 
 /// Whether a page with this [`ink_fraction`] is probably a blank side.
 /// Strictly below [`BLANK_INK_FRACTION`].
@@ -277,7 +284,12 @@ pub struct CaptureTiming {
 }
 
 /// A prepared capture.
+///
+/// Non-exhaustive: the `license` field exists only with that feature, and
+/// features are unified across a build, so read the fields rather than
+/// constructing one.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Capture {
     /// The pages, in the order the scanner delivered them.
     pub pages: Vec<PreparedPage>,
@@ -811,6 +823,7 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "license"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod card_tests {
     use image::{
         GrayImage,

@@ -577,7 +577,7 @@ pub struct ScanRequest {
 ///
 /// Never derives `Serialize`: a captured page is potentially a patient's
 /// identity document, and persisting it into the egui layout state — which is
-/// written to disk on every shutdown — would put PHI somewhere nobody expects
+/// written to disk on every shutdown — would put personal data somewhere nobody expects
 /// to find it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ScannedPage {
@@ -664,7 +664,7 @@ pub enum ScanError {
     #[error("The scanner reported an error: {detail}")]
     Backend {
         /// Backend diagnostic text. Device and option names only — a backend
-        /// never sees document content, so this cannot carry PHI.
+        /// never sees document content, so this cannot carry personal data.
         detail: String,
     },
 
@@ -901,7 +901,7 @@ impl AuditProgress {
 /// a log with nothing in it, and no way to tell a driver that refused to open
 /// from a device that was never asked. `report` gets the device's address, how
 /// long the probe took, and the error when there was one — none of which is
-/// PHI. The device is still kept with `capabilities: None`, as
+/// personal data. The device is still kept with `capabilities: None`, as
 /// [`AuditedDevice`] says it must be.
 ///
 /// `may_probe` is asked before each device. One it refuses is kept the same
@@ -2088,7 +2088,7 @@ All options specific to device `fixed:0':
 
     /// The four entries the front desk lists (2026-12-15), as the marked
     /// format prints them.
-    fn front_desk_entries() -> String {
+    fn listed_entries() -> String {
         [
             "epsonds:libusb:002:002|Epson|ES-400|ESC/I-2",
             "airscan:e0:Brother MFC-L2820DW|eSCL|Brother MFC-L2820DW|ip=192.0.2.17",
@@ -2117,7 +2117,7 @@ var ready = a || b || c || d;
         // entry, the one it found, shares the page's last line.
         let stdout = format!(
             "{STATUS_PAGE}\n{STATUS_PAGE}\n{STATUS_PAGE}{DEVICE_ENTRY_MARKER}escl:https://192.0.2.17:443|Brother|MFC-L2820DW|flatbed scanner\n{}",
-            front_desk_entries()
+            listed_entries()
         );
         let listing = parse_device_list(&stdout);
         let names: Vec<&str> = listing.devices.iter().map(|device| device.name.as_str()).collect();
@@ -2139,7 +2139,7 @@ var ready = a || b || c || d;
 
     #[test]
     fn a_clean_list_reports_nothing_unexpected() {
-        let listing = parse_device_list(&front_desk_entries());
+        let listing = parse_device_list(&listed_entries());
         assert_eq!(listing.devices.len(), 4);
         assert_eq!(listing.devices[2].display_label(), "Acme CardScan 100");
         assert_eq!(listing.unexpected_lines, 0);

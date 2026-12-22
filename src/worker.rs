@@ -32,17 +32,20 @@
 //! When a job's deadline passes, or [`ScanWorker::abandon`] is called,
 //! [`ScanWorker::poll`] answers [`ScanError::TimedOut`] (or nothing, for an
 //! abandon) and the worker is free for the next job at once. The thread that
-//! was running the job is **left behind, not stopped**: no platform here
-//! offers a way to interrupt a driver call from outside. If that call ever
-//! returns, its result is discarded.
+//! was running the job is **left behind, not stopped**: this crate does not
+//! yet cancel a driver call in progress. (WIA has `IWiaTransfer::Cancel` and
+//! SANE's child process could be killed early; neither is wired to a deadline
+//! here, because neither has been tried on hardware.) If the abandoned call
+//! ever returns, its result is discarded.
 //!
 //! So the application is unblocked, but the device may not be:
 //!
 //! * **WIA**: the abandoned transfer still holds the device, and a new scan on the same scanner
 //!   usually fails with the driver's "busy" until it lets go or the scanner is power-cycled.
 //! * **TWAIN**: the source manager is one per process and this crate serialises its jobs, so the
-//!   next TWAIN call queues behind the abandoned one. It runs on its own worker thread and under
-//!   its own deadline, so it times out too rather than hanging.
+//!   next TWAIN call, an audit's listing included, queues behind the abandoned one. Give every job
+//!   after an abandonment a deadline: with one it times out too, and without one it waits for as
+//!   long as the abandoned call does.
 //! * **SANE**: the `scanimage` child already has its own ten-minute limit and is killed when it
 //!   expires; a shorter deadline here abandons the wait, and the child lives until that limit.
 //!
@@ -160,11 +163,14 @@ impl ScanWorker {
     /// Start looking for scanners. Returns whether the job started: `false`
     /// when one is already running or the thread could not be created.
     ///
-    /// `deadline` bounds the whole audit; `None` relies on the backend's own
+    /// `deadline` bounds the whole audit. `None` relies on the backend's own
     /// bounds ([`crate::backend::AUDIT_DEADLINE`],
-    /// [`crate::backend::AUDIT_BUDGET`]).
+    /// [`crate::backend::AUDIT_BUDGET`]), which cover a slow probe but not a
+    /// listing stuck behind an abandoned job; prefer a deadline.
     pub fn start_audit(&mut self, deadline: Option<Duration>) -> bool {
-        self.progress.record(0, 0);
+        // A fresh counter for each audit: an abandoned audit's thread still
+        // holds the old one and may go on writing to it.
+        self.progress = AuditProgress::default();
         let progress = self.progress.clone();
         self.spawn(JobKind::Audit, deadline, move |backend| {
             Outcome::Audit(backend.audit_reporting(&|probed, listed| progress.record(probed, listed)))

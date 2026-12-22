@@ -38,7 +38,7 @@
 //! after 67 s: that was the driver relenting, not this code, and a USB
 //! transport that simply goes quiet extends no such courtesy.
 //!
-//! ## Failure text is not PHI
+//! ## Failure text is not personal data
 //!
 //! `scanimage`'s stderr names devices, options and transport states. It never
 //! sees document content, so surfacing it verbatim is safe and is much more
@@ -631,7 +631,7 @@ impl ScannerBackend for SaneCliBackend {
         if !memory_backed {
             // Loud, but not fatal: a front desk that cannot scan is a worse
             // outcome than one that scans through a disk. The path is a random
-            // directory name, not PHI.
+            // directory name, not personal data.
             log::warn!(
                 "scanner: scratch directory {} is not confirmed memory-backed; captured pages will touch persistent storage before they are removed",
                 dir.display()
@@ -905,13 +905,13 @@ mod tests {
                  for arg in \"$@\"; do\n\
                  case \"$arg\" in --batch=*) template=${{arg#--batch=}} ;; esac\n\
                  done\n\
-                 cat <<'FRONT_DESK_STDOUT'\n{stdout}\nFRONT_DESK_STDOUT\n\
+                 cat <<'STUB_STDOUT'\n{stdout}\nSTUB_STDOUT\n\
                  page=1\n\
                  while [ \"$page\" -le {pages} ]; do\n\
                  printf 'side %s' \"$page\" > \"$(printf \"$template\" \"$page\")\"\n\
                  page=$((page + 1))\n\
                  done\n\
-                 cat >&2 <<'FRONT_DESK_STDERR'\n{stderr}\nFRONT_DESK_STDERR\n\
+                 cat >&2 <<'STUB_STDERR'\n{stderr}\nSTUB_STDERR\n\
                  exit {code}\n"
             ))
         }
@@ -923,9 +923,9 @@ mod tests {
             Self::from_script(&format!(
                 "#!/bin/sh\n\
                  if [ \"$1\" = -f ]; then\n\
-                 cat <<'FRONT_DESK_LISTING'\n{listing}\nFRONT_DESK_LISTING\n\
+                 cat <<'STUB_LISTING'\n{listing}\nSTUB_LISTING\n\
                  else\n\
-                 cat <<'FRONT_DESK_OPTIONS'\n{options}\nFRONT_DESK_OPTIONS\n\
+                 cat <<'STUB_OPTIONS'\n{options}\nSTUB_OPTIONS\n\
                  fi\n"
             ))
         }
