@@ -4,8 +4,11 @@
 #![allow(rustdoc::private_intra_doc_links)]
 
 pub mod backend;
+pub mod capture;
 pub mod dpi;
 pub mod image_ops;
+#[cfg(feature = "license")]
+pub mod license;
 mod orientation;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sane;
