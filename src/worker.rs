@@ -62,10 +62,13 @@
 //! each job, which is what WIA's per-thread COM apartment needs.
 
 use std::{
-    sync::mpsc::{
-        self,
-        Receiver,
-        TryRecvError,
+    sync::{
+        Arc,
+        mpsc::{
+            self,
+            Receiver,
+            TryRecvError,
+        },
     },
     thread,
     time::{
@@ -94,8 +97,14 @@ use crate::backend::{
 
 /// Builds the backend a job runs against, on the job's own thread. A plain
 /// function pointer, so it crosses threads without sharing anything and a
-/// test can swap in a fake.
-pub type BackendFactory = fn() -> Box<dyn ScannerBackend + Send + Sync>;
+/// test can swap in a fake. The backend never leaves that thread, so it need
+/// not be `Send`.
+pub type BackendFactory = fn() -> Box<dyn ScannerBackend>;
+
+/// Called from a job's thread when there is something new to poll for: a
+/// result, or an audit's progress. A user interface that only redraws on
+/// demand asks for a redraw here.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 /// What a finished job answered.
 #[derive(Clone, Debug, PartialEq)]
@@ -120,7 +129,7 @@ pub struct PreparedCapture {
     pub capture: Capture,
 }
 
-/// Which kind of job is running.
+/// Which kind of built-in job is running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobKind {
     /// Looking for scanners.
@@ -131,34 +140,81 @@ pub enum JobKind {
     Capture,
 }
 
+/// What a job has to work with, on its own thread.
+pub struct JobContext<'a> {
+    /// The backend, built on this thread for this job.
+    pub backend: &'a dyn ScannerBackend,
+    /// Cancelled when the job is given up on and the worker was told to pass
+    /// that on ([`ScanWorker::cancel_scans`]). Hand it to
+    /// [`ScannerBackend::acquire_cancellable`], or look at it in a long loop.
+    pub cancel: &'a CancelToken,
+    /// Where an audit reports how far it has got.
+    pub progress: &'a AuditProgress,
+    waker: Option<&'a Waker>,
+}
+
+impl JobContext<'_> {
+    /// Tell whoever is polling that there is something new to see.
+    pub fn wake(&self) {
+        if let Some(waker) = self.waker {
+            waker();
+        }
+    }
+}
+
+/// How [`ScanWorker::poll_job`] found the job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Polled<T> {
+    /// It answered.
+    Finished(T),
+    /// Its deadline passed; it is no longer waited for.
+    TimedOut {
+        /// The deadline, in seconds.
+        seconds: u64,
+    },
+    /// Its thread ended without answering: it panicked.
+    Died,
+}
+
 /// The job in flight.
-struct Running {
-    kind: JobKind,
-    results: Receiver<Outcome>,
+struct Running<T> {
+    kind: Option<JobKind>,
+    results: Receiver<T>,
     started: Instant,
     deadline: Option<Duration>,
     /// Cancelled when the job is given up on, for a backend that can stop.
     cancel: CancelToken,
 }
 
-/// One background scanning job at a time, polled rather than waited on.
-pub struct ScanWorker {
+/// One background job at a time, polled rather than waited on.
+///
+/// `T` is what a job answers. The built-in jobs ([`Self::start_audit`],
+/// [`Self::start_acquire`], [`Self::start_capture`]) answer an [`Outcome`];
+/// an application with its own result type runs its own closures through
+/// [`Self::start`] and reads them with [`Self::poll_job`].
+pub struct ScanWorker<T = Outcome> {
     factory: BackendFactory,
-    running: Option<Running>,
+    running: Option<Running<T>>,
     progress: AuditProgress,
     /// Whether giving up on a job also asks its backend to stop.
     cancel_scans: bool,
+    waker: Option<Waker>,
 }
 
-impl std::fmt::Debug for ScanWorker {
+impl<T> std::fmt::Debug for ScanWorker<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ScanWorker")
-            .field("busy", &self.busy())
+            .field("busy", &self.running.is_some())
             .finish_non_exhaustive()
     }
 }
 
-impl ScanWorker {
+/// [`crate::default_backend`], as a [`BackendFactory`].
+fn default_backend() -> Box<dyn ScannerBackend> {
+    crate::default_backend()
+}
+
+impl<T: Send + 'static> ScanWorker<T> {
     /// A worker that builds its backend with `factory`.
     #[must_use]
     pub fn new(factory: BackendFactory) -> Self {
@@ -167,7 +223,25 @@ impl ScanWorker {
             running: None,
             progress: AuditProgress::default(),
             cancel_scans: false,
+            waker: None,
         }
+    }
+
+    /// A worker on this platform's [`crate::default_backend`].
+    #[must_use]
+    pub fn with_default_backend() -> Self {
+        Self::new(default_backend)
+    }
+
+    /// Build the backend for later jobs with `factory` instead.
+    pub fn set_backend_factory(&mut self, factory: BackendFactory) {
+        self.factory = factory;
+    }
+
+    /// Call `waker` from a job's thread whenever there is something new to
+    /// poll for. Applies to jobs started after this call.
+    pub fn set_waker(&mut self, waker: Waker) {
+        self.waker = Some(waker);
     }
 
     /// Whether a deadline or an [`Self::abandon`] also asks the backend to
@@ -177,22 +251,10 @@ impl ScanWorker {
         self.cancel_scans = enabled;
     }
 
-    /// A worker on this platform's [`crate::default_backend`].
+    /// Whether a job is in flight. A job whose deadline has passed still
+    /// counts until a poll has reported it.
     #[must_use]
-    pub fn with_default_backend() -> Self {
-        Self::new(crate::default_backend)
-    }
-
-    /// The kind of job in flight, if there is one. A job whose deadline has
-    /// passed still counts until [`Self::poll`] has reported it.
-    #[must_use]
-    pub fn busy(&self) -> Option<JobKind> {
-        self.running.as_ref().map(|running| running.kind)
-    }
-
-    /// Whether a job is in flight.
-    #[must_use]
-    pub fn is_busy(&self) -> bool {
+    pub const fn is_busy(&self) -> bool {
         self.running.is_some()
     }
 
@@ -204,77 +266,52 @@ impl ScanWorker {
         self.progress.snapshot()
     }
 
-    /// Start looking for scanners. Returns whether the job started: `false`
-    /// when one is already running or the thread could not be created.
+    /// Run `job` on a new thread, against a backend built there. Returns
+    /// whether it started: `false` when a job is already running or the
+    /// thread could not be created.
     ///
-    /// `deadline` bounds the whole audit. `None` relies on the backend's own
-    /// bounds ([`crate::backend::AUDIT_DEADLINE`],
-    /// [`crate::backend::AUDIT_BUDGET`]), which cover a slow probe but not a
-    /// listing stuck behind an abandoned job; prefer a deadline.
-    pub fn start_audit(&mut self, deadline: Option<Duration>) -> bool {
-        // A fresh counter for each audit: an abandoned audit's thread still
-        // holds the old one and may go on writing to it.
-        self.progress = AuditProgress::default();
-        let progress = self.progress.clone();
-        self.spawn(JobKind::Audit, deadline, move |backend, _cancel| {
-            Outcome::Audit(backend.audit_reporting(&|probed, listed| progress.record(probed, listed)))
-        })
-    }
-
-    /// Start one acquisition. Returns whether the job started: `false` when
-    /// one is already running or the thread could not be created.
-    ///
-    /// `deadline` is how long to wait for the pages. Size it for the largest
-    /// batch worth waiting for, not for one page: a fifty-page duplex batch
-    /// at 300 dpi is minutes of honest work. `None` waits for as long as the
-    /// driver takes.
-    pub fn start_acquire(&mut self, request: ScanRequest, deadline: Option<Duration>) -> bool {
-        self.spawn(JobKind::Acquire, deadline, move |backend, cancel| {
-            Outcome::Pages(backend.acquire_cancellable(&request, cancel))
-        })
-    }
-
-    /// Start one acquisition and prepare its pages on the same background
-    /// thread ([`capture::prepare`]): the whole way from the scanner to pages
-    /// worth showing, without blocking the caller for either half. Returns
-    /// whether the job started.
-    ///
-    /// `deadline` covers the scan and the preparation together. Preparation
-    /// is plain computation, a second or so a page when this crate is built
-    /// optimized, and it cannot hang; allow for it on a long batch.
-    pub fn start_capture(&mut self, request: ScanRequest, options: CaptureOptions, deadline: Option<Duration>) -> bool {
-        self.spawn(JobKind::Capture, deadline, move |backend, cancel| {
-            Outcome::Capture(backend.acquire_cancellable(&request, cancel).map(|pages| {
-                let delivered = capture::delivered_resolution(&pages, request.resolution);
-                Box::new(PreparedCapture {
-                    delivered,
-                    capture: capture::prepare(pages, &options),
-                })
-            }))
-        })
+    /// `deadline` is how long [`Self::poll_job`] waits before giving up on
+    /// it; `None` waits for as long as the job takes. The job itself is not
+    /// interrupted (see the module docs).
+    pub fn start(
+        &mut self,
+        deadline: Option<Duration>,
+        job: impl FnOnce(&JobContext<'_>) -> T + Send + 'static,
+    ) -> bool {
+        self.spawn(None, deadline, job)
     }
 
     fn spawn(
         &mut self,
-        kind: JobKind,
+        kind: Option<JobKind>,
         deadline: Option<Duration>,
-        job: impl FnOnce(&dyn ScannerBackend, &CancelToken) -> Outcome + Send + 'static,
+        job: impl FnOnce(&JobContext<'_>) -> T + Send + 'static,
     ) -> bool {
         if self.running.is_some() {
             return false;
         }
+        // A fresh counter for each job: an abandoned audit's thread still
+        // holds the old one and may go on writing to it.
+        self.progress = AuditProgress::default();
         let factory = self.factory;
         let (sender, results) = mpsc::channel();
         let cancel = CancelToken::new();
-        let job_cancel = cancel.clone();
+        let (job_cancel, progress, waker) = (cancel.clone(), self.progress.clone(), self.waker.clone());
         let spawned = thread::Builder::new()
             .name("paperpath-scan".to_owned())
             .spawn(move || {
                 // Built here, on the thread that uses it.
                 let backend = factory();
+                let context = JobContext {
+                    backend: backend.as_ref(),
+                    cancel: &job_cancel,
+                    progress: &progress,
+                    waker: waker.as_ref(),
+                };
                 // A send that fails means the job was abandoned and nobody is
                 // listening: its result is dropped with it.
-                let _ = sender.send(job(backend.as_ref(), &job_cancel));
+                let _ = sender.send(job(&context));
+                context.wake();
             });
         match spawned {
             Ok(_detached) => {
@@ -288,42 +325,60 @@ impl ScanWorker {
                 true
             }
             Err(error) => {
-                log::warn!("worker: could not start a scanning thread: {error}");
+                log::warn!("worker: could not start a job's thread: {error}");
                 false
             }
         }
     }
 
+    /// Wait on a result that something else will send: a job running on a
+    /// thread the caller started itself, or a result handed over in a test.
+    /// The worker is busy until it arrives, its sender is dropped, or
+    /// `deadline` passes. Returns `false`, and takes nothing, when a job is
+    /// already running.
+    pub fn adopt(&mut self, results: Receiver<T>, deadline: Option<Duration>) -> bool {
+        if self.running.is_some() {
+            return false;
+        }
+        self.running = Some(Running {
+            kind: None,
+            results,
+            started: Instant::now(),
+            deadline,
+            cancel: CancelToken::new(),
+        });
+        true
+    }
+
     /// Collect the running job's answer, if it has one yet. Never blocks.
     ///
     /// Returns [`None`] while the job is still running and when there is no
-    /// job. A job whose deadline has passed answers
-    /// [`ScanError::TimedOut`] once and is abandoned (see the module docs for
-    /// what that leaves behind).
-    pub fn poll(&mut self) -> Option<Outcome> {
+    /// job. A job whose deadline has passed answers [`Polled::TimedOut`] once
+    /// and is no longer waited for (see the module docs for what that leaves
+    /// behind).
+    pub fn poll_job(&mut self) -> Option<Polled<T>> {
+        self.poll_with_kind().map(|(polled, _)| polled)
+    }
+
+    fn poll_with_kind(&mut self) -> Option<(Polled<T>, Option<JobKind>)> {
         let running = self.running.as_ref()?;
+        let kind = running.kind;
         match running.results.try_recv() {
-            Ok(outcome) => {
+            Ok(answer) => {
                 self.running = None;
-                Some(outcome)
+                Some((Polled::Finished(answer), kind))
             }
             Err(TryRecvError::Disconnected) => {
-                // The thread ended without answering: it panicked.
-                let kind = running.kind;
                 self.running = None;
-                let error = ScanError::Io {
-                    detail: "the scanning thread stopped without an answer".to_owned(),
-                };
-                Some(failed(kind, error))
+                Some((Polled::Died, kind))
             }
             Err(TryRecvError::Empty) => {
                 let limit = running.deadline?;
                 if running.started.elapsed() < limit {
                     return None;
                 }
-                let kind = running.kind;
                 log::warn!(
-                    "worker: a {kind:?} job passed its {}s deadline and is no longer waited for (asked to stop: {})",
+                    "worker: a job passed its {}s deadline and is no longer waited for (asked to stop: {})",
                     limit.as_secs(),
                     self.cancel_scans
                 );
@@ -331,31 +386,27 @@ impl ScanWorker {
                     running.cancel.cancel();
                 }
                 self.running = None;
-                Some(failed(
-                    kind,
-                    ScanError::TimedOut {
+                Some((
+                    Polled::TimedOut {
                         seconds: limit.as_secs(),
                     },
+                    kind,
                 ))
             }
         }
     }
 
     /// Give up on the running job without waiting for its deadline: the
-    /// person scanning pressed Cancel. The worker is free at once and
-    /// [`Self::poll`] will answer nothing for the job. Returns whether there
-    /// was a job to give up on.
+    /// person scanning pressed Cancel. The worker is free at once and a poll
+    /// will answer nothing for the job. Returns whether there was a job to
+    /// give up on.
     ///
     /// Whether the scanner itself stops depends on the backend. See the module
     /// docs.
     pub fn abandon(&mut self) -> bool {
         match self.running.take() {
             Some(running) => {
-                log::info!(
-                    "worker: a {:?} job was abandoned by request (asked to stop: {})",
-                    running.kind,
-                    self.cancel_scans
-                );
+                log::info!("worker: a job was abandoned by request (asked to stop: {})", self.cancel_scans);
                 if self.cancel_scans {
                     running.cancel.cancel();
                 }
@@ -366,12 +417,79 @@ impl ScanWorker {
     }
 }
 
-/// The failed outcome of a job of `kind`.
-const fn failed(kind: JobKind, error: ScanError) -> Outcome {
-    match kind {
-        JobKind::Audit => Outcome::Audit(Err(error)),
-        JobKind::Acquire => Outcome::Pages(Err(error)),
-        JobKind::Capture => Outcome::Capture(Err(error)),
+impl ScanWorker<Outcome> {
+    /// The kind of built-in job in flight, if there is one.
+    #[must_use]
+    pub fn busy(&self) -> Option<JobKind> {
+        self.running.as_ref().and_then(|running| running.kind)
+    }
+
+    /// Start looking for scanners. Returns whether the job started: `false`
+    /// when one is already running or the thread could not be created.
+    ///
+    /// `deadline` bounds the whole audit. `None` relies on the backend's own
+    /// bounds ([`crate::backend::AUDIT_DEADLINE`],
+    /// [`crate::backend::AUDIT_BUDGET`]), which cover a slow probe but not a
+    /// listing stuck behind an abandoned job; prefer a deadline.
+    pub fn start_audit(&mut self, deadline: Option<Duration>) -> bool {
+        self.spawn(Some(JobKind::Audit), deadline, |job| {
+            Outcome::Audit(job.backend.audit_reporting(&|probed, listed| {
+                job.progress.record(probed, listed);
+                job.wake();
+            }))
+        })
+    }
+
+    /// Start one acquisition. Returns whether the job started: `false` when
+    /// one is already running or the thread could not be created.
+    ///
+    /// `deadline` is how long to wait for the pages. Size it for the largest
+    /// batch worth waiting for, not for one page: a fifty-page duplex batch
+    /// at 300 dpi is minutes of honest work. `None` waits for as long as the
+    /// driver takes.
+    pub fn start_acquire(&mut self, request: ScanRequest, deadline: Option<Duration>) -> bool {
+        self.spawn(Some(JobKind::Acquire), deadline, move |job| {
+            Outcome::Pages(job.backend.acquire_cancellable(&request, job.cancel))
+        })
+    }
+
+    /// Start one acquisition and prepare its pages on the same background
+    /// thread ([`capture::prepare`]): the whole way from the scanner to pages
+    /// worth showing, without blocking the caller for either half. Returns
+    /// whether the job started.
+    ///
+    /// `deadline` covers the scan and the preparation together. Preparation
+    /// is plain computation, a second or so a page when this crate is built
+    /// optimized, and it cannot hang; allow for it on a long batch.
+    pub fn start_capture(&mut self, request: ScanRequest, options: CaptureOptions, deadline: Option<Duration>) -> bool {
+        self.spawn(Some(JobKind::Capture), deadline, move |job| {
+            Outcome::Capture(job.backend.acquire_cancellable(&request, job.cancel).map(|pages| {
+                let delivered = capture::delivered_resolution(&pages, request.resolution);
+                Box::new(PreparedCapture {
+                    delivered,
+                    capture: capture::prepare(pages, &options),
+                })
+            }))
+        })
+    }
+
+    /// Collect the running job's [`Outcome`], if it has one yet. Never
+    /// blocks. A passed deadline is [`ScanError::TimedOut`], and a job that
+    /// died is [`ScanError::Io`], in the outcome of the job's own kind.
+    pub fn poll(&mut self) -> Option<Outcome> {
+        let (polled, kind) = self.poll_with_kind()?;
+        let error = match polled {
+            Polled::Finished(outcome) => return Some(outcome),
+            Polled::TimedOut { seconds } => ScanError::TimedOut { seconds },
+            Polled::Died => ScanError::Io {
+                detail: "the scanning thread stopped without an answer".to_owned(),
+            },
+        };
+        Some(match kind {
+            Some(JobKind::Audit) => Outcome::Audit(Err(error)),
+            Some(JobKind::Capture) => Outcome::Capture(Err(error)),
+            Some(JobKind::Acquire) | None => Outcome::Pages(Err(error)),
+        })
     }
 }
 
@@ -456,15 +574,15 @@ mod tests {
         }
     }
 
-    fn stoppable() -> Box<dyn ScannerBackend + Send + Sync> {
+    fn stoppable() -> Box<dyn ScannerBackend> {
         Box::new(Stoppable)
     }
 
-    fn fake() -> Box<dyn ScannerBackend + Send + Sync> {
+    fn fake() -> Box<dyn ScannerBackend> {
         Box::new(Fake)
     }
 
-    fn panicking() -> Box<dyn ScannerBackend + Send + Sync> {
+    fn panicking() -> Box<dyn ScannerBackend> {
         panic!("a backend that cannot be built");
     }
 
@@ -622,6 +740,65 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         assert_eq!(STOPPED.load(Ordering::SeqCst), stopped_before + 2);
         assert!(worker.poll().is_none());
+    }
+
+    #[test]
+    fn an_application_runs_its_own_jobs_and_is_woken_when_they_answer() {
+        let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        static WOKEN: AtomicUsize = AtomicUsize::new(0);
+        let woken_before = WOKEN.load(Ordering::SeqCst);
+        // Its own result type, and a job that has nothing to do with scanning.
+        let mut worker: ScanWorker<String> = ScanWorker::new(fake);
+        worker.set_waker(Arc::new(|| {
+            WOKEN.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert!(worker.start(Some(Duration::from_secs(5)), |job| {
+            job.progress.record(1, 2);
+            job.wake();
+            format!("{} device(s)", job.backend.list_devices().map_or(0, |devices| devices.len()))
+        }));
+        assert!(!worker.start(None, |_| String::new()), "one job at a time");
+
+        let started = Instant::now();
+        let mut answer = None;
+        while answer.is_none() && started.elapsed() < Duration::from_secs(2) {
+            answer = worker.poll_job();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(answer, Some(Polled::Finished("1 device(s)".to_owned())));
+        assert_eq!(worker.audit_progress(), (1, 2));
+        assert!(WOKEN.load(Ordering::SeqCst) >= woken_before + 2, "on progress and on the answer");
+
+        // A deadline and a death, for a job of the application's own.
+        assert!(worker.start(Some(Duration::from_millis(20)), |_| {
+            thread::sleep(Duration::from_millis(300));
+            String::new()
+        }));
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(worker.poll_job(), Some(Polled::TimedOut { seconds: 0 }));
+        assert!(worker.start(None, |_| panic!("a job that dies")));
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(worker.poll_job(), Some(Polled::Died));
+        thread::sleep(Duration::from_millis(300));
+    }
+
+    #[test]
+    fn a_result_produced_elsewhere_is_adopted_and_polled_like_any_other() {
+        let mut worker: ScanWorker<u32> = ScanWorker::new(fake);
+        let (sender, results) = mpsc::channel();
+        assert!(worker.adopt(results, None));
+        assert!(worker.is_busy() && worker.poll_job().is_none(), "busy until it is sent");
+        let (_other, second) = mpsc::channel::<u32>();
+        assert!(!worker.adopt(second, None), "one job at a time");
+        sender.send(7).unwrap();
+        assert_eq!(worker.poll_job(), Some(Polled::Finished(7)));
+        assert!(!worker.is_busy());
+
+        // A sender dropped without sending is a job that died.
+        let (sender, results) = mpsc::channel::<u32>();
+        assert!(worker.adopt(results, None));
+        drop(sender);
+        assert_eq!(worker.poll_job(), Some(Polled::Died));
     }
 
     #[test]
