@@ -135,11 +135,12 @@ one it does, reporting the move.
 
 `paperpath::worker::ScanWorker` runs one audit or acquisition at a time on its
 own thread and is polled for the answer. A job can carry a deadline: when it
-passes, or the job is abandoned, the worker stops waiting and asks the backend
-to stop. WIA does stop: on an Ambir nScan 690gt the driver ran the rest of the
-sheet out and the scanner answered again four seconds later. TWAIN and SANE do
-not act on a cancel yet, and no backend can reach a driver that has hung, so
-there the application is unblocked and the device may not be.
+passes, or the job is abandoned, the worker stops waiting and is free for the
+next job. It can also ask the backend to stop the scan (`cancel_scans`), which
+is off by default because drivers differ: over WIA an Ambir nScan 690gt
+stopped and answered again four seconds later, while an Epson ES-400 scanned
+its sheet to the end regardless and, once in two tries, then refused every
+scan until it was power-cycled. No cancel reaches a driver that has hung.
 
 ## What has actually been run on hardware
 
@@ -165,10 +166,11 @@ Known limits, none of them fixed by packaging this as a crate:
   names, so `Flatbed` and `ADF Duplex` can reach the same item.
 * **The SANE capability probe names no `--source`**, so it reads the default
   source's options. Unverified against a driver that narrows them per source.
-* **Only WIA can cancel a scan in progress** (`acquire_cancellable`), and only
-  while its driver is still reporting progress. TWAIN and SANE run to their
-  own end; SANE kills its `scanimage` child after ten minutes. `ScanWorker`'s
-  deadline and abandon free the application either way.
+* **Cancelling a scan in progress is WIA-only and depends on the driver**
+  (`acquire_cancellable`): one driver stops, another finishes its page first
+  and may need a power cycle afterwards. TWAIN and SANE run to their own end;
+  SANE kills its `scanimage` child after ten minutes. `ScanWorker`'s deadline
+  and abandon free the application either way.
 * **A SANE audit is sequential** and its device listing is the floor of every
   search: around ten seconds with four devices on the machine it was measured
   on. A probe already running when the audit budget is spent is let finish.

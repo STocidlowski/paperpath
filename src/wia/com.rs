@@ -41,6 +41,10 @@ use std::sync::{
     Arc,
     Mutex,
     PoisonError,
+    atomic::{
+        AtomicBool,
+        Ordering,
+    },
 };
 
 use windows::{
@@ -662,7 +666,18 @@ fn classify(err: &windows::core::Error) -> WiaError {
         WIA_ERROR_PAPER_JAM => WiaError::PaperJam,
         WIA_ERROR_OFFLINE => WiaError::DeviceOffline,
         WIA_ERROR_BUSY => WiaError::Busy,
-        _ => WiaError::Driver { detail: err.message() },
+        // The code goes with the message: some drivers answer with a code
+        // Windows has no text for, and an empty sentence helps nobody.
+        code => {
+            let message = err.message();
+            WiaError::Driver {
+                detail: if message.trim().is_empty() {
+                    format!("code {code:#010X}")
+                } else {
+                    format!("{message} (code {code:#010X})")
+                },
+            }
+        }
     }
 }
 
@@ -1239,6 +1254,78 @@ pub(crate) fn acquire(
     pages
 }
 
+/// How often the cancel watcher looks at its token.
+const CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// Passes a cancel on to a transfer **from another thread**, for a driver that
+/// makes no callback while it scans.
+///
+/// The callback route ([`TransferSink_Impl::stop_if_cancelled`]) only works
+/// when the driver calls back. Measured on an Epson ES-400: its driver made no
+/// callback for the 32.7 s a long 600 dpi duplex sheet took, so a cancel asked
+/// for at one second was only seen after the sheet had gone through. This
+/// thread does not wait to be called: when the token is cancelled it resolves
+/// its own reference to the transfer, in its own apartment, and calls
+/// `IWiaTransfer::Cancel` while the scanning thread is still inside
+/// `Download`.
+///
+/// Dropping the watch stops the thread and waits for it.
+struct CancelWatch {
+    done: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CancelWatch {
+    /// Start watching `cancel` for `transfer`. A watch that cannot be set up
+    /// is logged and skipped: the callback route still applies.
+    fn start(transfer: &IWiaTransfer, cancel: &crate::backend::CancelToken) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let agile = match windows::core::AgileReference::new(transfer) {
+            Ok(agile) => agile,
+            Err(err) => {
+                log::debug!("wia: no cross-thread cancel for this transfer: {err}");
+                return Self { done, thread: None };
+            }
+        };
+        let (cancel, finished) = (cancel.clone(), Arc::clone(&done));
+        let thread = std::thread::Builder::new()
+            .name("paperpath-wia-cancel".to_owned())
+            .spawn(move || {
+                while !finished.load(Ordering::SeqCst) {
+                    if cancel.is_cancelled() {
+                        // Declared first, so it is dropped after the interface.
+                        let Ok(_com) = ComGuard::new() else {
+                            return;
+                        };
+                        match agile.resolve() {
+                            // SAFETY: a live interface resolved for this
+                            // apartment; `Cancel` takes no arguments.
+                            Ok(transfer) => match unsafe { transfer.Cancel() } {
+                                Ok(()) => log::info!("wia: cancel passed to the driver from the watcher"),
+                                Err(err) => log::debug!("wia: the watcher's cancel answered {err}"),
+                            },
+                            Err(err) => log::debug!("wia: the watcher could not reach the transfer: {err}"),
+                        }
+                        return;
+                    }
+                    std::thread::sleep(CANCEL_POLL);
+                }
+            })
+            .ok();
+        Self { done, thread }
+    }
+}
+
+impl Drop for CancelWatch {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            // A watcher that panicked has nothing left to clean up.
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Pull every page the feeder holds, transcoding each as it arrives.
 ///
 /// Split out of [`acquire`] so configuring the scan and draining it stay
@@ -1250,6 +1337,9 @@ fn collect_pages(
     want_gray: bool,
     readback_dpi: Option<u32>,
 ) -> Result<Vec<crate::wia::WiaPage>, WiaError> {
+    // Lives for the whole batch; dropped, and its thread joined, on every
+    // way out of this function.
+    let _watch = CancelWatch::start(transfer, cancel);
     let mut pages: Vec<crate::wia::WiaPage> = Vec::new();
     let mut total_bytes = 0_usize;
     let mut download_ms: u128 = 0;

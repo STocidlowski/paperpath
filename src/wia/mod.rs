@@ -450,8 +450,11 @@ pub fn acquire(request: &WiaRequest) -> Result<Vec<WiaPage>, WiaError> {
 /// stop the transfer (`IWiaTransfer::Cancel`) the next time it reports
 /// progress or asks for a page, and the call answers [`WiaError::Cancelled`].
 ///
-/// A driver that is not reporting progress, because it has hung, is not
-/// reached by this.
+/// What the driver then does is its own business. Measured: an Ambir nScan
+/// 690gt ran its sheet out and was ready again in about four seconds; an Epson
+/// ES-400 accepted the cancel, scanned its sheet to the end anyway, and after
+/// one of two such runs refused every scan until it was power-cycled. A
+/// driver that has hung is not reached at all.
 ///
 /// # Errors
 /// As [`acquire`], plus [`WiaError::Cancelled`].

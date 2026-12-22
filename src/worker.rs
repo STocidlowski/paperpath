@@ -29,25 +29,34 @@
 //!
 //! ## What a deadline does, and does not do
 //!
-//! When a job's deadline passes, or [`ScanWorker::abandon`] is called, two
-//! things happen at once. The job's [`CancelToken`] is cancelled, which asks
-//! the backend to stop if it can ([`ScannerBackend::acquire_cancellable`]);
-//! and the worker stops waiting: [`ScanWorker::poll`] answers
-//! [`ScanError::TimedOut`] (or nothing, for an abandon) and the worker is free
-//! for the next job. The job's thread is not waited for; whatever it answers
-//! later is discarded.
+//! When a job's deadline passes, or [`ScanWorker::abandon`] is called, the
+//! worker stops waiting: [`ScanWorker::poll`] answers [`ScanError::TimedOut`]
+//! (or nothing, for an abandon) and the worker is free for the next job. The
+//! job's thread is not waited for; whatever it answers later is discarded.
 //!
-//! What happens to the scanner depends on the backend:
+//! **By default that is all it does**, and the scan itself runs on to its own
+//! end on a thread nobody is waiting for. With
+//! [`ScanWorker::cancel_scans`] switched on, the job's [`CancelToken`] is
+//! cancelled too, which asks the backend to stop
+//! ([`ScannerBackend::acquire_cancellable`]). It is off by default because
+//! what a driver does with a cancel is the driver's business, and the two
+//! measured so far (both over WIA, a long sheet at 600 dpi) disagree:
 //!
-//! * **WIA** stops for real. Measured on an Ambir nScan 690gt at 600 dpi: the driver was told to
-//!   cancel at its first progress report, ran the rest of the sheet out at feed speed, and the
-//!   device answered a new request 4 seconds later. A scan started inside that window can meet the
-//!   driver's "busy". A driver that has hung makes no progress reports, so nothing reaches it: its
-//!   thread is left behind holding the device.
-//! * **TWAIN** and **SANE** do not act on the token yet. The acquisition runs on to its own end
-//!   (SANE's `scanimage` child is killed at ten minutes) on a thread nobody is waiting for. TWAIN's
-//!   source manager is one per process and this crate serialises its jobs, so the next TWAIN call,
-//!   an audit's listing included, queues behind it: give every job after an abandonment a deadline.
+//! * **Ambir nScan 690gt**: stops. Told at its first progress report, the driver ran the rest of
+//!   the sheet out at feed speed and the scanner answered a new request about 4 seconds later.
+//! * **Epson ES-400**: does not stop, and may be left unusable. The driver accepted the cancel one
+//!   second in and scanned on for the remaining 32 seconds of the sheet, discarding the pages at
+//!   the end. After one of two cancelled runs every later scan failed at once with a generic
+//!   driver error until the scanner was power-cycled; after the other it scanned normally.
+//!
+//! So switch it on for scanners you have tried it on. TWAIN and SANE do not
+//! act on the token at all yet. And no cancel reaches a driver that has hung.
+//!
+//! After an abandonment the device may still be busy: a WIA scan started
+//! while the old transfer winds down can meet the driver's "busy", and TWAIN's
+//! source manager is one per process with its jobs serialised by this crate,
+//! so the next TWAIN call, an audit's listing included, queues behind the
+//! abandoned one. Give every job after an abandonment a deadline.
 //!
 //! One job runs at a time. The backend is built on the worker's thread for
 //! each job, which is what WIA's per-thread COM apartment needs.
@@ -115,6 +124,8 @@ pub struct ScanWorker {
     factory: BackendFactory,
     running: Option<Running>,
     progress: AuditProgress,
+    /// Whether giving up on a job also asks its backend to stop.
+    cancel_scans: bool,
 }
 
 impl std::fmt::Debug for ScanWorker {
@@ -133,7 +144,15 @@ impl ScanWorker {
             factory,
             running: None,
             progress: AuditProgress::default(),
+            cancel_scans: false,
         }
+    }
+
+    /// Whether a deadline or an [`Self::abandon`] also asks the backend to
+    /// stop the scan. Off by default; see the module docs for what the
+    /// scanners measured so far do with it before switching it on.
+    pub const fn cancel_scans(&mut self, enabled: bool) {
+        self.cancel_scans = enabled;
     }
 
     /// A worker on this platform's [`crate::default_backend`].
@@ -262,10 +281,13 @@ impl ScanWorker {
                 }
                 let kind = running.kind;
                 log::warn!(
-                    "worker: a {kind:?} job passed its {}s deadline; it was asked to stop and is no longer waited for",
-                    limit.as_secs()
+                    "worker: a {kind:?} job passed its {}s deadline and is no longer waited for (asked to stop: {})",
+                    limit.as_secs(),
+                    self.cancel_scans
                 );
-                running.cancel.cancel();
+                if self.cancel_scans {
+                    running.cancel.cancel();
+                }
                 self.running = None;
                 Some(failed(
                     kind,
@@ -287,8 +309,14 @@ impl ScanWorker {
     pub fn abandon(&mut self) -> bool {
         match self.running.take() {
             Some(running) => {
-                log::info!("worker: a {:?} job was abandoned by request and asked to stop", running.kind);
-                running.cancel.cancel();
+                log::info!(
+                    "worker: a {:?} job was abandoned by request (asked to stop: {})",
+                    running.kind,
+                    self.cancel_scans
+                );
+                if self.cancel_scans {
+                    running.cancel.cancel();
+                }
                 true
             }
             None => false,
@@ -503,10 +531,19 @@ mod tests {
     }
 
     #[test]
-    fn a_deadline_and_an_abandon_both_tell_a_backend_that_can_stop_to_stop() {
+    fn a_deadline_and_an_abandon_tell_a_backend_to_stop_only_when_asked_to() {
         let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let stopped_before = STOPPED.load(Ordering::SeqCst);
+
+        // By default the scan is left to run: the worker only stops waiting.
+        let mut passive = ScanWorker::new(stoppable);
+        assert!(passive.start_acquire(request("left running"), None));
+        assert!(passive.abandon());
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(STOPPED.load(Ordering::SeqCst), stopped_before, "nothing was told to stop");
+
         let mut worker = ScanWorker::new(stoppable);
+        worker.cancel_scans(true);
 
         assert!(worker.start_acquire(request("slow"), Some(Duration::from_millis(40))));
         assert_eq!(
