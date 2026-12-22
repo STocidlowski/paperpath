@@ -1683,15 +1683,18 @@ Options specific to device `epsonds:libusb:001:002':
         // 121 s inside CreateDevice on 2026-09-10.
         let devices = vec![fake_device("fast-a"), fake_device("stuck"), fake_device("fast-b")];
         let started = Instant::now();
-        let audited = audit_in_parallel(devices, Duration::from_millis(300), |name| {
+        // Generous margins: the prompt probes only have to be scheduled
+        // within the deadline, and on a machine busy with the rest of the
+        // suite 300 ms was sometimes not enough for that.
+        let audited = audit_in_parallel(devices, Duration::from_millis(1_500), |name| {
             if name == "stuck" {
-                thread::sleep(Duration::from_secs(3));
+                thread::sleep(Duration::from_secs(10));
             }
             Ok(fake_capabilities())
         });
         let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < Duration::from_secs(6),
             "took {elapsed:?}; the deadline did not hold"
         );
         let names: Vec<&str> = audited.iter().map(|a| a.device.name.as_str()).collect();
