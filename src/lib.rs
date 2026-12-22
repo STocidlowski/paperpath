@@ -18,6 +18,9 @@ pub mod sane;
 #[cfg(target_pointer_width = "64")]
 pub mod twain;
 pub mod wia;
+// Threads, so not on wasm.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod worker;
 
 pub use backend::{
     AuditedDevice,

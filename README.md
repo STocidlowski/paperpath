@@ -92,6 +92,53 @@ drops the flat-coloured rows a driver pads a short sheet with. `Background`
 also has `Light` (trim to what is not white) and `Dark` (a light document on
 black) for when you know the scanner and want that rule only.
 
+## From frames to pages
+
+`acquire` returns what the scanner delivered. `paperpath::capture::prepare`
+is the rest of the job, as one call on plain data: decode, settle the
+scanner's backing (once for a card, so both sides are treated alike), trim,
+measure a skew and an orientation to offer, measure print for blank-side
+detection, decide whether a gray page's paper can be whitened, and build a
+thumbnail.
+
+```rust,no_run
+use paperpath::capture::{CaptureOptions, prepare};
+# let pages: Vec<paperpath::ScannedPage> = todo!();
+let capture = prepare(pages, &CaptureOptions::default());
+for page in &capture.pages {
+    println!("{:?} px, blank: {}", page.pixel_size, page.looks_blank());
+}
+```
+
+`image_ops` also has the later steps: `bake_page_whitened` applies a
+whitening level, a straighten and a quarter turn to a kept page and picks the
+smaller of PNG and JPEG for a large one, and `inspect_rgba` renders the same
+result small for showing first.
+
+## Reading a license
+
+With the `license` feature, a card capture reads the PDF417 barcode on a
+driver's license or identity card and parses the AAMVA record in it
+(`paperpath::license`). The read also says which way up the card went in, so
+`prepare` stores both sides upright and takes a picture from the card's face.
+A record is advisory, for a person to confirm, and prints no values under
+`{:?}`.
+
+## Remembering a scanner
+
+`paperpath::profile::ScanProfile` is a stored choice of device and options.
+It seeds what is unset from what the device offers, never choosing a one-bit
+mode, and moves a stored mode or resolution the device no longer accepts onto
+one it does, reporting the move.
+
+## Not blocking, and not waiting for ever
+
+`paperpath::worker::ScanWorker` runs one audit or acquisition at a time on its
+own thread and is polled for the answer. A job can carry a deadline: when it
+passes, the worker answers `ScanError::TimedOut` and is free for the next job.
+The thread stuck in the driver is left behind, not stopped, so the
+application is unblocked even when the device is not.
+
 ## What has actually been run on hardware
 
 This crate was extracted from a clinic's front-desk application. It is honest
@@ -116,9 +163,10 @@ Known limits, none of them fixed by packaging this as a crate:
   names, so `Flatbed` and `ADF Duplex` can reach the same item.
 * **The SANE capability probe names no `--source`**, so it reads the default
   source's options. Unverified against a driver that narrows them per source.
-* **Only SANE has an acquisition deadline** (ten minutes, for the whole run,
-  not reset as pages land). A WIA or TWAIN driver that hangs holds the calling
-  thread, and `acquire` takes no cancel signal on any backend.
+* **No backend can cancel a scan in progress.** SANE kills its `scanimage`
+  child after ten minutes; a WIA or TWAIN driver that hangs holds its thread.
+  `ScanWorker` gives the application a deadline and an abandon, which free the
+  application and leave that thread and possibly the device behind.
 * **A SANE audit is sequential** and its device listing is the floor of every
   search: around ten seconds with four devices on the machine it was measured
   on. A probe already running when the audit budget is spent is let finish.
