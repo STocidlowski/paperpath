@@ -120,6 +120,47 @@ pub fn delivered_dpi(page: &ScannedPage) -> Option<u32> {
     page.delivered_dpi.or_else(|| header_dpi(&page.bytes))
 }
 
+/// Whether two resolutions are the same within 2%: the slack a
+/// pixels-per-metre header needs (300 dpi is stored as 11,811 per metre).
+#[must_use]
+pub const fn same_dpi(delivered: u32, asked: u32) -> bool {
+    delivered.abs_diff(asked).saturating_mul(50) <= asked
+}
+
+/// How the resolution an acquisition delivered compares with the one asked
+/// for, across the pages that say ([`delivered_dpi`]).
+///
+/// A scanner does not always deliver what it accepted: a driver may round a
+/// request to its optical resolution, or ignore it. An application that sizes
+/// its output from the request needs to know before it keeps the pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveredResolution {
+    /// Every page that says a resolution says the one asked for, or none of
+    /// them says anything.
+    AsAsked,
+    /// Every page that says a resolution says this one, and it is not the one
+    /// asked for.
+    Other(u32),
+    /// The pages disagree: some as asked and some not, or two different
+    /// others. Carries the first resolution that was not the one asked for.
+    Mixed(u32),
+}
+
+/// Compare what was delivered with what was asked for. Pages that say
+/// nothing are not counted either way; use [`delivered_dpi`] to count them.
+#[must_use]
+pub fn delivered_resolution(pages: &[ScannedPage], requested: u32) -> DeliveredResolution {
+    let said: Vec<u32> = pages.iter().filter_map(delivered_dpi).collect();
+    let Some(&first) = said.iter().find(|dpi| !same_dpi(**dpi, requested)) else {
+        return DeliveredResolution::AsAsked;
+    };
+    if said.iter().all(|dpi| same_dpi(*dpi, first)) {
+        DeliveredResolution::Other(first)
+    } else {
+        DeliveredResolution::Mixed(first)
+    }
+}
+
 /// What is being captured, which decides how the frames relate to each other.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CaptureKind {
@@ -811,6 +852,23 @@ mod tests {
 
         let plain = prepare(vec![png(&page)], &CaptureOptions { trim: false, ..CaptureOptions::default() });
         assert!(plain.pages[0].whiten_threshold.is_none() && plain.pages[0].original_thumbnail.is_empty());
+    }
+
+    #[test]
+    fn what_was_delivered_is_compared_with_what_was_asked() {
+        let at = |dpi: Option<u32>| ScannedPage {
+            bytes: Vec::new(),
+            content_type: "image/png",
+            delivered_dpi: dpi,
+        };
+        // 11,811 per metre reads back as 300; a hair either way is still 300.
+        assert!(same_dpi(300, 300) && same_dpi(299, 300) && same_dpi(305, 300) && !same_dpi(200, 300));
+        assert_eq!(delivered_resolution(&[at(Some(300)), at(Some(299))], 300), DeliveredResolution::AsAsked);
+        assert_eq!(delivered_resolution(&[at(None), at(None)], 300), DeliveredResolution::AsAsked, "nothing said");
+        assert_eq!(delivered_resolution(&[], 300), DeliveredResolution::AsAsked);
+        assert_eq!(delivered_resolution(&[at(Some(300)), at(None)], 200), DeliveredResolution::Other(300));
+        assert_eq!(delivered_resolution(&[at(Some(200)), at(Some(600))], 200), DeliveredResolution::Mixed(600));
+        assert_eq!(delivered_resolution(&[at(Some(300)), at(Some(600))], 200), DeliveredResolution::Mixed(300));
     }
 
     #[test]

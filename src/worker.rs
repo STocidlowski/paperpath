@@ -74,6 +74,14 @@ use std::{
     },
 };
 
+use crate::{
+    capture::{
+        self,
+        Capture,
+        CaptureOptions,
+        DeliveredResolution,
+    },
+};
 use crate::backend::{
     AuditProgress,
     AuditedDevice,
@@ -98,6 +106,18 @@ pub enum Outcome {
     /// A [`ScanWorker::start_acquire`]: the pages, or why there are none.
     /// [`ScanError::TimedOut`] when the deadline passed first.
     Pages(Result<Vec<ScannedPage>, ScanError>),
+    /// A [`ScanWorker::start_capture`]: the acquisition, prepared.
+    Capture(Result<Box<PreparedCapture>, ScanError>),
+}
+
+/// What a [`ScanWorker::start_capture`] job answers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedCapture {
+    /// How the resolution delivered compares with the one asked for, read
+    /// from the frames before any trim re-encoded them.
+    pub delivered: DeliveredResolution,
+    /// The pages, prepared.
+    pub capture: Capture,
 }
 
 /// Which kind of job is running.
@@ -107,6 +127,8 @@ pub enum JobKind {
     Audit,
     /// Scanning.
     Acquire,
+    /// Scanning, then preparing the pages.
+    Capture,
 }
 
 /// The job in flight.
@@ -209,6 +231,26 @@ impl ScanWorker {
     pub fn start_acquire(&mut self, request: ScanRequest, deadline: Option<Duration>) -> bool {
         self.spawn(JobKind::Acquire, deadline, move |backend, cancel| {
             Outcome::Pages(backend.acquire_cancellable(&request, cancel))
+        })
+    }
+
+    /// Start one acquisition and prepare its pages on the same background
+    /// thread ([`capture::prepare`]): the whole way from the scanner to pages
+    /// worth showing, without blocking the caller for either half. Returns
+    /// whether the job started.
+    ///
+    /// `deadline` covers the scan and the preparation together. Preparation
+    /// is plain computation, a second or so a page when this crate is built
+    /// optimized, and it cannot hang; allow for it on a long batch.
+    pub fn start_capture(&mut self, request: ScanRequest, options: CaptureOptions, deadline: Option<Duration>) -> bool {
+        self.spawn(JobKind::Capture, deadline, move |backend, cancel| {
+            Outcome::Capture(backend.acquire_cancellable(&request, cancel).map(|pages| {
+                let delivered = capture::delivered_resolution(&pages, request.resolution);
+                Box::new(PreparedCapture {
+                    delivered,
+                    capture: capture::prepare(pages, &options),
+                })
+            }))
         })
     }
 
@@ -329,6 +371,7 @@ const fn failed(kind: JobKind, error: ScanError) -> Outcome {
     match kind {
         JobKind::Audit => Outcome::Audit(Err(error)),
         JobKind::Acquire => Outcome::Pages(Err(error)),
+        JobKind::Capture => Outcome::Capture(Err(error)),
     }
 }
 
@@ -463,6 +506,25 @@ mod tests {
         };
         assert_eq!(pages[0].bytes, b"scanner");
         assert!(!worker.is_busy() && worker.poll().is_none(), "answered once");
+    }
+
+    #[test]
+    fn a_capture_job_scans_and_prepares_on_the_workers_thread() {
+        let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        ACQUIRE_MS.store(0, Ordering::SeqCst);
+        let mut worker = ScanWorker::new(fake);
+        // The fake's "page" is not an image, and says it came as asked.
+        assert!(worker.start_capture(request("scanner"), CaptureOptions::default(), Some(Duration::from_secs(5))));
+        assert_eq!(worker.busy(), Some(JobKind::Capture));
+        let Some(Outcome::Capture(Ok(prepared))) = wait(&mut worker) else {
+            panic!("the capture arrives");
+        };
+        assert_eq!(prepared.delivered, DeliveredResolution::AsAsked);
+        assert_eq!(prepared.capture.pages.len(), 1, "kept, though it would not decode");
+        assert!(!prepared.capture.pages[0].decoded);
+
+        assert!(worker.start_capture(request("empty"), CaptureOptions::default(), None));
+        assert_eq!(wait(&mut worker), Some(Outcome::Capture(Err(ScanError::FeederEmpty))));
     }
 
     #[test]
