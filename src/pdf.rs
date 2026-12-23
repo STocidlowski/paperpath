@@ -547,13 +547,24 @@ pub enum PageSearch {
 }
 
 /// A PDF from [`searchable_pdf`], and what was done for each page.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `{:?}` shows the file's size and not the file, which holds the pages.
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SearchablePdf {
     /// The file.
     pub pdf: Vec<u8>,
     /// For each page in order, whether its text is in the file.
     pub pages: Vec<PageSearch>,
+}
+
+impl fmt::Debug for SearchablePdf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SearchablePdf")
+            .field("pdf", &format_args!("<{} bytes>", self.pdf.len()))
+            .field("pages", &self.pages)
+            .finish()
+    }
 }
 
 impl SearchablePdf {
@@ -594,13 +605,11 @@ fn searchable_pdf_by(pages: &[ScannedPage], options: &PdfOptions, recognize: &dy
     for page in pages {
         let read = match &nothing_to_read_with {
             Some(reason) => Err(reason.clone()),
-            // The same picture `embed` places: a JPEG that says it is to be
-            // turned is read turned, so the words land on the page as shown.
-            None => image_ops::decode_oriented(&page.bytes)
+            None => decode_as_placed(&page.bytes)
                 .map_err(|error| OcrError::Failed {
                     detail: format!("the page could not be decoded: {error}"),
                 })
-                .and_then(|decoded| recognize(&decoded.image)),
+                .and_then(|decoded| recognize(&decoded)),
         };
         let (text, outcome) = match read {
             Ok(text) if text.words.is_empty() => (None, PageSearch::NoWords),
@@ -620,6 +629,18 @@ fn searchable_pdf_by(pages: &[ScannedPage], options: &PdfOptions, recognize: &dy
     }
     let pdf = pages_to_pdf_with_text(pages, &texts, options)?;
     Ok(SearchablePdf { pdf, pages: outcomes })
+}
+
+/// A page decoded the way up [`embed`] places it, which is the frame its
+/// words' rectangles must be in: a JPEG whose EXIF says to turn it is
+/// turned, and nothing else is.
+fn decode_as_placed(bytes: &[u8]) -> Result<DynamicImage, image_ops::ImageOpError> {
+    let is_jpeg = bytes.starts_with(&[0xFF, 0xD8]);
+    if is_jpeg && image_ops::probe(bytes).is_ok_and(|probe| probe.exif_transformed) {
+        image_ops::decode_oriented(bytes).map(|oriented| oriented.image)
+    } else {
+        image_ops::decode(bytes)
+    }
 }
 
 /// Turn one page's bytes into an image object's data, and say how many pixels
@@ -2211,6 +2232,7 @@ mod tests {
             ]
         );
         assert_eq!((made.searchable_pages(), asked.get()), (2, 4));
+        assert!(format!("{made:?}").starts_with(&format!("SearchablePdf {{ pdf: <{} bytes>, pages: [Searchable {{ words: 2 }}, NoWords, ", made.pdf.len())));
         assert_eq!(assert_well_formed(&made.pdf), 2 + 4 * 3 + 6 + 2 + 1);
         let texts = [Some(words(&["word", "another"])), None, None, Some(words(&["word", "another"]))];
         assert_eq!(made.pdf, pages_to_pdf_with_text(&pages, &texts, &archival()).unwrap());

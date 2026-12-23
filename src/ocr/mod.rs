@@ -23,16 +23,17 @@
 //!
 //! * **Windows** uses the recogniser built into Windows,
 //!   `Windows.Media.Ocr`. It is in every Windows 10 and 11 (Microsoft
-//!   documents it from Windows 10 build 10240, and Rust's Windows targets
-//!   need Windows 10), but it only reads the languages whose recognisers are
+//!   documents the class as "introduced in 10.0.10240.0", the first Windows
+//!   10, and Rust's Windows targets need Windows 10), but it only reads the languages whose recognisers are
 //!   installed, which follow the Windows display languages; a Windows with
 //!   none answers [`OcrError::NoLanguage`], and a Windows edition without
 //!   the component answers [`OcrError::EngineMissing`] when it cannot be
 //!   started. It gives no confidence for a word.
 //!
-//!   Microsoft's documentation says the `Windows.Media.Ocr` classes "are
-//!   only supported for desktop apps with package identity", that is, ones
-//!   installed from an MSIX package. This crate calls them from an ordinary
+//!   Microsoft's documentation of the namespace says: "APIs in the
+//!   Windows.Media.Ocr namespace are only supported for desktop apps with
+//!   package identity. This means that the app is installed and run from an
+//!   MSIX package." This crate calls them from an ordinary
 //!   program with no package, which works on the Windows 11 it was tried on
 //!   and is what Microsoft's own samples for Rust do, but it is not what the
 //!   documentation promises: treat it as working and unsupported.
@@ -71,7 +72,11 @@
 //! where the words are: they still cover the print, which is what search
 //! and selection need. In the same way its rectangles on a crooked page are
 //! the words' outer boxes, with no angle, where Windows' recogniser gives the
-//! angle and rectangles that turn with it.
+//! angle and rectangles that turn with it. And Tesseract reads a crooked
+//! page worse: of three drawn pages turned 1.5 and 3 degrees it read two in
+//! full and lost a third of the words of the other, where Windows'
+//! recogniser lost none. Straighten a page first
+//! ([`image_ops::deskew_document`]) where that matters.
 
 use std::time::Duration;
 
@@ -166,11 +171,16 @@ pub struct OcrOptions {
     /// So an upright page of text costs about half as much again as one
     /// reading (measured: 0.31 s against 0.20 s a page with Windows'
     /// recogniser), one upside down a reading more than that, and one on its
-    /// side, or with only a few words on it, four or five readings. On 28
-    /// drawn pages at each of the four turns this put the words on the print
-    /// every time with both engines (with Windows', the test page of four
-    /// words by a margin of one word); with Tesseract a page took 2.3 s
-    /// where one reading took 1.6 s. [`image_ops::estimate_orientation`] was tried
+    /// side, or with only a few words on it, four or five readings.
+    ///
+    /// Measured on 28 drawn pages at each of the four turns. With Windows'
+    /// recogniser the turn was found every time (for the test page of four
+    /// words, by a margin of one word). With Tesseract every upright page
+    /// was left upright and every upside-down page was found, one of them
+    /// through a reading on its side; a page on a side Tesseract reads as it
+    /// lies or upside down from that, and it was returned so (where the
+    /// words then land was checked on one of the pages, not on all). With
+    /// Tesseract a page took 2.3 s where one reading took 1.6 s. [`image_ops::estimate_orientation`] was tried
     /// for the same job: it is a hundred times quicker and was never wrong,
     /// but it named the turn for only a quarter of the turned pages.
     ///
@@ -307,19 +317,12 @@ pub fn availability() -> OcrAvailability {
 /// [`availability`] tells beforehand; [`OcrError::ImageTooLarge`];
 /// [`OcrError::TimedOut`] and [`OcrError::Failed`] from the engine.
 pub fn recognize(image: &DynamicImage, options: &OcrOptions) -> Result<PageText, OcrError> {
-    recognize_with(image, options, &|gray| read(gray, options))
-}
-
-/// One reading by this build's engine.
-fn read(image: &GrayImage, options: &OcrOptions) -> Result<Reading, OcrError> {
-    #[cfg(all(feature = "ocr", windows))]
+    #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
     {
-        windows::read(image, options.language.as_deref())
+        recognize_with(image, options, &|gray| read(gray, options))
     }
-    #[cfg(all(feature = "ocr", not(windows), not(target_arch = "wasm32")))]
-    {
-        tesseract::read(tesseract::TESSERACT, image, options.language.as_deref(), options.timeout)
-    }
+    // Answered before anything is done with the page: there is nothing to
+    // prepare it for, and wasm has no clock for the timing either.
     #[cfg(any(not(feature = "ocr"), target_arch = "wasm32"))]
     {
         let _ = (image, options);
@@ -327,8 +330,22 @@ fn read(image: &GrayImage, options: &OcrOptions) -> Result<Reading, OcrError> {
     }
 }
 
+/// One reading by this build's engine.
+#[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+fn read(image: &GrayImage, options: &OcrOptions) -> Result<Reading, OcrError> {
+    #[cfg(windows)]
+    {
+        windows::read(image, options.language.as_deref())
+    }
+    #[cfg(not(windows))]
+    {
+        tesseract::read(tesseract::TESSERACT, image, options.language.as_deref(), options.timeout)
+    }
+}
+
 /// [`recognize`] over any engine: the part that decides which way up the
 /// page is and puts the words back in the frame of the image as given.
+#[cfg_attr(any(not(feature = "ocr"), target_arch = "wasm32"), allow(dead_code))]
 fn recognize_with(image: &DynamicImage, options: &OcrOptions, engine: &dyn Fn(&GrayImage) -> Result<Reading, OcrError>) -> Result<PageText, OcrError> {
     let (width, height) = (image.width(), image.height());
     if u64::from(width) * u64::from(height) > MAX_PIXELS {

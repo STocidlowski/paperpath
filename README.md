@@ -202,9 +202,14 @@ Things to know:
   default (`OcrOptions::detect_orientation`) the busiest third of the page is
   read again upside down, and a page that reads thinly is read on its sides,
   and the best reading is kept. On 28 drawn pages at each of the four turns
-  that put the words on the print every time with both engines. It adds
-  about half a reading to an upright page: switch it off for pages already
-  known to be upright.
+  Windows' recogniser found the turn every time; with Tesseract every
+  upside-down page was found and no upright page was turned (a page on its
+  side Tesseract reads as it lies). It adds about half a reading to an
+  upright page: switch it off for pages already known to be upright.
+* **Straighten a crooked page first on Linux.** Windows' recogniser read
+  pages turned 1.5 and 3 degrees as well as straight ones and its words were
+  placed within half a point; Tesseract lost a third of the words on one of
+  three such pages.
 * **Time and size**, a letter page of 350 words at 300 dpi: about 0.45 s more
   with Windows' recogniser and 2.1 to 2.8 s more with Tesseract 5.5; the text
   adds about 8 KB to a one-page file (3.4 KB for the font and its maps, once
