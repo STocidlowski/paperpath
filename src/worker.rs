@@ -771,25 +771,56 @@ mod tests {
 
         let started = Instant::now();
         let mut answer = None;
-        while answer.is_none() && started.elapsed() < Duration::from_secs(2) {
+        while answer.is_none() && started.elapsed() < PATIENCE {
             answer = worker.poll_job();
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(answer, Some(Polled::Finished("1 device(s)".to_owned())));
         assert_eq!(worker.audit_progress(), (1, 2));
+        // The wake for the answer comes after the answer is sent, so it may
+        // not have been counted yet when the answer is read.
+        let started = Instant::now();
+        while WOKEN.load(Ordering::SeqCst) < woken_before + 2 && started.elapsed() < PATIENCE {
+            thread::sleep(Duration::from_millis(5));
+        }
         assert!(WOKEN.load(Ordering::SeqCst) >= woken_before + 2, "on progress and on the answer");
 
-        // A deadline and a death, for a job of the application's own.
-        assert!(worker.start(Some(Duration::from_millis(20)), |_| {
-            thread::sleep(Duration::from_millis(300));
+        // A deadline and a death, for a job of the application's own. The
+        // job answers only when it is let go, which is after the deadline
+        // has been seen to pass: however late this thread polls, the job
+        // cannot have finished first.
+        let (let_go, held) = mpsc::channel::<()>();
+        let (ending, ended) = mpsc::channel::<()>();
+        assert!(worker.start(Some(Duration::from_millis(20)), move |_| {
+            // Dropped when the job returns, which is what `ended` waits for.
+            let _ending = ending;
+            // An error is the sender dropped, which is the letting go.
+            let _ = held.recv();
             String::new()
         }));
-        thread::sleep(Duration::from_millis(60));
-        assert_eq!(worker.poll_job(), Some(Polled::TimedOut { seconds: 0 }));
+        assert_eq!(poll_until_answered(&mut worker), Some(Polled::TimedOut { seconds: 0 }));
         assert!(worker.start(None, |_| panic!("a job that dies")));
-        thread::sleep(Duration::from_millis(100));
-        assert_eq!(worker.poll_job(), Some(Polled::Died));
-        thread::sleep(Duration::from_millis(300));
+        assert_eq!(poll_until_answered(&mut worker), Some(Polled::Died));
+        // The job nobody waits for is let go and seen out, so that it is not
+        // still running when the next test takes its turn.
+        drop(let_go);
+        assert_eq!(ended.recv_timeout(PATIENCE), Err(mpsc::RecvTimeoutError::Disconnected));
+    }
+
+    /// The longest a test waits for something that takes milliseconds on an
+    /// idle machine. Only a failing run ever waits this long.
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    /// Poll until the job answers, times out or dies.
+    fn poll_until_answered(worker: &mut ScanWorker<String>) -> Option<Polled<String>> {
+        let started = Instant::now();
+        while started.elapsed() < PATIENCE {
+            if let Some(polled) = worker.poll_job() {
+                return Some(polled);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        None
     }
 
     #[test]
