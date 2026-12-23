@@ -64,10 +64,10 @@ pub const BLANK_INK_FRACTION: f32 = 0.02;
 /// deleting a real side.
 pub const NO_DOCUMENT_INK: f32 = 1.0;
 
-/// Sample every nth pixel when measuring print. The share is a statistic, not
-/// a count, and sixteen samples per answer pixel is far more than a
-/// two-percent decision needs.
-const INK_SAMPLE_STEP: usize = 4;
+/// Sample every nth pixel each way when measuring print. The share is a
+/// statistic, not a count, and this is far more than a two-percent decision
+/// needs.
+const INK_SAMPLE_STRIDE: usize = 2;
 
 /// Longest edge of a page's thumbnail unless [`CaptureOptions`] says another.
 pub const DEFAULT_THUMBNAIL_EDGE: u32 = 220;
@@ -84,7 +84,9 @@ pub fn looks_blank(ink_fraction: f32) -> bool {
 
 /// The share of a trimmed page that is printed, 0.0 to 1.0.
 ///
-/// On a light page: the share of samples under [`INK_LEVEL`]. On a
+/// On a light page: the share of samples under [`INK_LEVEL`], leaving out the
+/// scanner's backing where a strip of it is left along an edge of the trim
+/// (a short dark run from the very edge of a row or column). On a
 /// [`Background::Dark`] one that question has no meaning (the backing is
 /// black and so is ink), so the document is measured instead
 /// ([`image_ops::ink_fraction_on_dark`]); a side that cannot be judged there
@@ -96,12 +98,29 @@ pub fn ink_fraction(image: &DynamicImage, background: Background) -> f32 {
         return image_ops::ink_fraction_on_dark(image).unwrap_or(NO_DOCUMENT_INK);
     }
     let gray = image.to_luma8();
+    let (width, height) = (gray.width(), gray.height());
+    let is_dark = |x: u32, y: u32| gray.get_pixel(x, y).0[0] < INK_LEVEL;
+    // How much of each line's start and end is backing (see `edge_residue`).
+    let left: Vec<u32> = (0..height).map(|y| edge_residue(width, |x| is_dark(x, y))).collect();
+    let right: Vec<u32> = (0..height).map(|y| edge_residue(width, |x| is_dark(width - 1 - x, y))).collect();
+    let top: Vec<u32> = (0..width).map(|x| edge_residue(height, |y| is_dark(x, y))).collect();
+    let bottom: Vec<u32> = (0..width).map(|x| edge_residue(height, |y| is_dark(x, height - 1 - y))).collect();
+
     let mut sampled = 0_u32;
     let mut dark = 0_u32;
-    for level in gray.as_raw().iter().step_by(INK_SAMPLE_STEP) {
-        sampled = sampled.saturating_add(1);
-        if *level < INK_LEVEL {
-            dark = dark.saturating_add(1);
+    for y in (0..height).step_by(INK_SAMPLE_STRIDE) {
+        for x in (0..width).step_by(INK_SAMPLE_STRIDE) {
+            let residue = x < left[y as usize]
+                || width - 1 - x < right[y as usize]
+                || y < top[x as usize]
+                || height - 1 - y < bottom[x as usize];
+            if residue {
+                continue;
+            }
+            sampled = sampled.saturating_add(1);
+            if is_dark(x, y) {
+                dark = dark.saturating_add(1);
+            }
         }
     }
     if sampled == 0 {
@@ -111,6 +130,26 @@ pub fn ink_fraction(image: &DynamicImage, background: Background) -> f32 {
     #[allow(clippy::cast_possible_truncation)]
     let share = (f64::from(dark) / f64::from(sampled)) as f32;
     share
+}
+
+/// The most of a line, from either end, that is taken for backing and not
+/// print: a twentieth of it. A sheet three degrees crooked in its box leaves
+/// less.
+const EDGE_RESIDUE_SHARE: u32 = 20;
+
+/// How many samples at the start of a line are the scanner's backing and not
+/// the page: the unbroken dark run from the very edge, when it is short.
+///
+/// A trim is a box, and a sheet is never quite square in it: wedges of gray
+/// backing and the shadow at the sheet's edge are left along the sides. On a
+/// measured blank side they were all of the "print" there was (3.1% of the
+/// page on a Brother ADS-2700W, against a 2% threshold) and the interior read
+/// zero. A run longer than the cap is print that reaches the edge, and none
+/// of it is skipped.
+fn edge_residue(length: u32, is_dark_at: impl Fn(u32) -> bool) -> u32 {
+    let cap = length / EDGE_RESIDUE_SHARE;
+    let run = (0..length).take_while(|position| is_dark_at(*position)).take(cap as usize + 1).count() as u32;
+    if run > cap { 0 } else { run }
 }
 
 /// The resolution a page was delivered at: what the backend said, else what
@@ -1128,6 +1167,38 @@ mod card_tests {
         let [width, height] = capture.pages[0].pixel_size;
         // Wider and taller than the 600 x 380 card: the box round it at 6 degrees.
         assert!(width > 620 && height > 420, "the box around a crooked card: {width}x{height}");
+    }
+
+    #[test]
+    fn backing_left_at_the_edges_of_a_crooked_blank_sheet_is_not_print() {
+        // A blank sheet about a degree crooked in its box: wedges of gray
+        // backing down the sides, and a thin strip along the bottom.
+        let blank = DynamicImage::ImageRgb8(image::RgbImage::from_fn(1800, 2700, |x, y| {
+            let wedge = y / 60;
+            let backing = x < wedge || x >= 1800 - (45 - wedge.min(45)) || y >= 2690;
+            image::Rgb(if backing { GRAY } else { [250, 250, 244] })
+        }));
+        // Next to nothing: a few samples where two strips meet in a corner.
+        let share = ink_fraction(&blank, Background::Light);
+        assert!(share < 0.001, "{share}");
+
+        // The same sheet with one line of print is not blank for it...
+        let mut printed = blank.to_rgb8();
+        for y in 400..412 {
+            for x in 300..1500 {
+                printed.put_pixel(x, y, image::Rgb([20, 20, 20]));
+            }
+        }
+        let one_line = ink_fraction(&DynamicImage::ImageRgb8(printed), Background::Light);
+        assert!(one_line > 0.002 && one_line < 0.02, "{one_line}");
+
+        // ...and print that reaches the edge is still print: a run too long
+        // to be backing is not skipped.
+        let banner = DynamicImage::ImageRgb8(image::RgbImage::from_fn(1000, 1000, |x, _| {
+            image::Rgb(if x < 300 { [10, 10, 10] } else { [250; 3] })
+        }));
+        let share = ink_fraction(&banner, Background::Light);
+        assert!((share - 0.3).abs() < 0.01, "{share}");
     }
 
     #[test]
