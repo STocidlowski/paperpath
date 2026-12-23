@@ -1546,6 +1546,60 @@ pub fn sheet_bounds_on_backing(
     (differing * 100 >= rows.len() * columns.len() * SHEET_SOLID_PERCENT).then_some((left, top, box_width, box_height))
 }
 
+/// The most of a line, from either end, that [`clear_backing_residue`] will
+/// paint: a twelfth of it, which is the wedge beside a letter sheet three
+/// degrees crooked.
+const RESIDUE_SHARE: u32 = 12;
+
+/// Paint white the scanner's backing left along the edges of a trimmed page.
+///
+/// A trim is a box and a sheet is never quite square in it, so wedges of the
+/// backing are left inside the box, with the shadow at the sheet's edge.
+/// They are not part of the document. Left in, they come out of paper
+/// whitening as gray triangles, and a page straightened afterwards turns
+/// them with it, so that the sheet looks as crooked as before.
+///
+/// From each end of every row and column, the unbroken run of samples that
+/// are the backing or darker (the shadow) is painted white. The run stops at
+/// the first sample of paper. A run longer than a twelfth of the line is not
+/// backing (a dark sheet, or print to the edge) and is left alone.
+///
+/// For a page trimmed against a toned backing ([`FrameBacking::Tone`]);
+/// `backing` is that tone.
+#[must_use]
+pub fn clear_backing_residue(image: &DynamicImage, backing: [u8; 3]) -> DynamicImage {
+    use image::GenericImage as _;
+    let gray = image.to_luma8();
+    let (width, height) = (gray.width(), gray.height());
+    // The backing or darker; paper is lighter than both.
+    let ceiling = luma_of(backing).saturating_add(BACKING_TOLERANCE);
+    let residue = |x: u32, y: u32| gray.get_pixel(x, y).0[0] <= ceiling;
+    let run = |length: u32, at: &dyn Fn(u32) -> bool| -> u32 {
+        let cap = length / RESIDUE_SHARE;
+        let run = (0..length).take_while(|position| at(*position)).take(cap as usize + 1).count() as u32;
+        if run > cap { 0 } else { run }
+    };
+    let mut cleared = image.clone();
+    let white = image::Rgba([255, 255, 255, 255]);
+    for y in 0..height {
+        for x in 0..run(width, &|x| residue(x, y)) {
+            cleared.put_pixel(x, y, white);
+        }
+        for x in 0..run(width, &|x| residue(width - 1 - x, y)) {
+            cleared.put_pixel(width - 1 - x, y, white);
+        }
+    }
+    for x in 0..width {
+        for y in 0..run(height, &|y| residue(x, y)) {
+            cleared.put_pixel(x, y, white);
+        }
+        for y in 0..run(height, &|y| residue(x, height - 1 - y)) {
+            cleared.put_pixel(x, height - 1 - y, white);
+        }
+    }
+    cleared
+}
+
 /// The least skew [`estimate_edge_skew`] reports, in degrees: below this a
 /// straight edge and the measurement's own noise cannot be told apart.
 pub const EDGE_SKEW_MIN_DEGREES: f32 = 0.3;
@@ -3242,6 +3296,36 @@ mod edge_skew_tests {
         });
         let frame = rotate_degrees_colored(&DynamicImage::ImageRgb8(scene), 5.0, GRAY);
         assert_eq!(estimate_edge_skew(&frame, GRAY), None);
+    }
+
+    #[test]
+    fn backing_left_in_the_box_round_a_crooked_sheet_is_painted_white() {
+        // A white sheet with a block of print, two degrees crooked.
+        let scene = RgbImage::from_fn(1000, 1300, |x, y| {
+            image::Rgb(if (100..900).contains(&x) && (100..1200).contains(&y) {
+                if (200..600).contains(&x) && (300..340).contains(&y) { [30, 30, 30] } else { [250, 250, 246] }
+            } else {
+                GRAY
+            })
+        });
+        let frame = rotate_degrees_colored(&DynamicImage::ImageRgb8(scene), 2.0, GRAY);
+        let (x, y, width, height) = sheet_bounds_on_backing(&frame, GRAY, false).unwrap();
+        let boxed = frame.crop_imm(x, y, width, height);
+        let backing_in = |image: &DynamicImage| image.to_rgb8().pixels().filter(|pixel| is_backing(pixel.0, GRAY)).count();
+        let dark_in = |image: &DynamicImage| image.to_luma8().pixels().filter(|pixel| pixel.0[0] < 100).count();
+        assert!(backing_in(&boxed) > 5_000, "wedges to begin with");
+
+        let cleared = clear_backing_residue(&boxed, GRAY);
+        assert_eq!((cleared.width(), cleared.height()), (boxed.width(), boxed.height()));
+        // What is left is the blended rim of the print, which passes through
+        // the backing's gray on its way from black to white.
+        assert!(backing_in(&cleared) < 300, "{} left", backing_in(&cleared));
+        assert_eq!(dark_in(&cleared), dark_in(&boxed), "the print is untouched");
+        assert_eq!(cleared.color(), boxed.color());
+
+        // A sheet darker than the backing all the way in is not "residue".
+        let dark_sheet = DynamicImage::ImageRgb8(RgbImage::from_pixel(400, 400, image::Rgb([90, 90, 90])));
+        assert_eq!(clear_backing_residue(&dark_sheet, GRAY).as_bytes(), dark_sheet.as_bytes());
     }
 
     #[test]

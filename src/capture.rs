@@ -566,10 +566,15 @@ pub fn prepare(pages: Vec<ScannedPage>, options: &CaptureOptions) -> Capture {
         };
         let processed = if options.trim {
             let cropped = image_ops::crop_to_frame_backing(&decoded, frame, delivered_dpi(&page));
-            if options.straighten_cards && options.kind == CaptureKind::Card {
-                straighten_card(cropped, &decoded, frame, delivered_dpi(&page))
-            } else {
-                cropped
+            match (options.kind, frame) {
+                (CaptureKind::Card, _) if options.straighten_cards => {
+                    straighten_card(cropped, &decoded, frame, delivered_dpi(&page))
+                }
+                // A document keeps the angle it was scanned at (straightening
+                // is offered, not done), so the backing beside it is cleared
+                // instead of cropped away.
+                (CaptureKind::Document, FrameBacking::Tone(tone)) => image_ops::clear_backing_residue(&cropped, tone),
+                _ => cropped,
             }
         } else {
             decoded
