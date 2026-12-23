@@ -18,6 +18,13 @@
   another JPEG quality, `max_dpi` to store a finer scan with fewer pixels,
   and `PdfInfo` for a title, author, subject, keywords and creation date
   (`PdfDate`). The file names `paperpath` and its version as its producer.
+- `pdf`: `PdfOptions::conformance`, and `PdfConformance::PdfA2b` to write a
+  PDF/A-2b file: an XMP packet that agrees with the document information, an
+  sRGB output intent (an embedded 456-byte CC0 profile), a file identifier
+  worked out from the content, and a PDF 1.7 header. The same input gives the
+  same bytes. A page under 3 or over 14,400 points a side is
+  `PdfError::PageSize`. Files from drawn test pages and from scans pass veraPDF 1.30.4; the
+  check is not automated. A plain file's bytes are unchanged.
 
 ## 0.2.0 (2026-12-22)
 

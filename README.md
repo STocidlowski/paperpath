@@ -137,6 +137,17 @@ let pdf = pages_to_pdf_with(&pages, &options)?;
 The file names `paperpath` as its producer and says nothing else about itself
 unless `PdfOptions::info` is filled in.
 
+`options.conformance = PdfConformance::PdfA2b` writes a PDF/A-2b file for
+keeping: the same pages, plus an XMP packet, an sRGB output intent (a 456-byte
+CC0 profile from [Compact ICC Profiles](https://github.com/saucecontrol/Compact-ICC-Profiles))
+and a file identifier worked out from the content, about 1.7 KB in all. What
+was validated: eleven files written from drawn test pages (gray, colour and
+one-bit; stored as JPEG, losslessly, and as JPEGs placed unchanged; one page
+and several mixed; with and without document information, including
+non-ASCII text) and two written from 300 dpi scans passed veraPDF 1.30.4's
+PDF/A-2b profile. That check is run by hand and is not part of `cargo test`:
+validate your own output where conformance is relied on.
+
 ## Reading a license
 
 With the `license` feature, a card capture reads the PDF417 barcode on a

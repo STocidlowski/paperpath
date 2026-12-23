@@ -4,10 +4,12 @@
 //! cargo run --example to_pdf -- out.pdf page-1.png page-2.png
 //! cargo run --example to_pdf -- --quality 60 out.pdf page-1.png page-2.png
 //! cargo run --example to_pdf -- --lossless out.pdf page-1.png page-2.png
+//! cargo run --example to_pdf -- --pdfa --title "Referral" out.pdf page-1.png
 //! ```
 //!
 //! Pages are stored as JPEG at quality 80 unless `--quality N` or `--lossless`
-//! says otherwise; `--max-dpi N` stores a finer page with fewer pixels.
+//! says otherwise; `--max-dpi N` stores a finer page with fewer pixels. `--pdfa`
+//! writes a PDF/A-2b file, and `--title TEXT` gives the file a title.
 
 use std::time::Instant;
 
@@ -15,12 +17,13 @@ use paperpath::{
     backend::ScannedPage,
     pdf::{
         PdfCompression,
+        PdfConformance,
         PdfOptions,
         pages_to_pdf_with,
     },
 };
 
-const USAGE: &str = "usage: to_pdf [--lossless | --quality N] [--max-dpi N] <out.pdf> <image>...";
+const USAGE: &str = "usage: to_pdf [--lossless | --quality N] [--max-dpi N] [--pdfa] [--title TEXT] <out.pdf> <image>...";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut options = PdfOptions::default();
@@ -34,6 +37,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 options.compression = PdfCompression::Jpeg { quality };
             }
             "--max-dpi" => options.max_dpi = Some(args.next().ok_or(USAGE)?.parse()?),
+            "--pdfa" => options.conformance = PdfConformance::PdfA2b,
+            "--title" => options.info.title = Some(args.next().ok_or(USAGE)?),
             _ => paths.push(arg),
         }
     }

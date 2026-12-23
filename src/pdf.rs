@@ -3,7 +3,8 @@
 //!
 //! [`pages_to_pdf`] takes pages as a backend or [`crate::capture`] hands them
 //! over and writes a PDF 1.4 file; [`pages_to_pdf_with`] takes [`PdfOptions`]
-//! as well. There is no text layer: the file is what the scanner saw, for
+//! as well, and with [`PdfConformance::PdfA2b`] writes a PDF/A-2b file for
+//! keeping. There is no text layer: the file is what the scanner saw, for
 //! sending or printing, and it is not searchable.
 //!
 //! By default a page is stored as a JPEG at quality
@@ -64,6 +65,48 @@ pub enum PdfError {
         /// What the decoder said.
         detail: String,
     },
+    /// A page is smaller or larger than [`PdfConformance::PdfA2b`] lets a page
+    /// be: a side under 3 points (a twenty-fourth of an inch) or over 14,400
+    /// (200 inches). No scanned sheet is either; a wrong resolution can be.
+    #[error("page {number} is not a size a PDF/A page may be (3 to 14,400 points a side)")]
+    PageSize {
+        /// The page, counted from 1.
+        number: usize,
+    },
+}
+
+/// The standard a file is written to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PdfConformance {
+    /// An ordinary PDF 1.4 file, the smallest: for sending, faxing and
+    /// printing.
+    #[default]
+    Plain,
+    /// PDF/A-2b (ISO 19005-2, level B): a file for keeping, which says what
+    /// it is and carries what a reader years from now needs to show it the
+    /// same way.
+    ///
+    /// The pages and their images are stored exactly as for
+    /// [`PdfConformance::Plain`]. The file gains about 1.7 KB:
+    ///
+    /// * an XMP metadata packet that names the file as PDF/A-2b and repeats
+    ///   what [`PdfInfo`] holds;
+    /// * a small sRGB colour profile as the file's output intent, which is
+    ///   what PDF/A reads gray and RGB images against;
+    /// * a file identifier worked out from the file's own bytes, so the same
+    ///   pages and options always give the same file.
+    ///
+    /// Two things differ from a plain file. A character XML cannot carry (a
+    /// control character other than a tab or a line end) is left out of
+    /// [`PdfInfo`]'s text, and text past 16,000 UTF-16 units is cut there,
+    /// so that the information dictionary and the XMP packet say the same.
+    /// And a page outside the sizes PDF/A allows is
+    /// [`PdfError::PageSize`].
+    ///
+    /// Level B is about how the file looks. It makes no promise that text
+    /// can be taken out of it, and there is none here to take.
+    PdfA2b,
 }
 
 /// How a page's image is stored in the file.
@@ -138,6 +181,8 @@ pub struct PdfOptions {
     pub max_dpi: Option<u32>,
     /// What the file says about itself. Nothing but its producer by default.
     pub info: PdfInfo,
+    /// The standard the file is written to. An ordinary PDF by default.
+    pub conformance: PdfConformance,
 }
 
 /// What a PDF says about itself: its document information.
@@ -236,6 +281,28 @@ impl PdfDate {
         }
         text
     }
+
+    /// As an XMP date: `2026-12-23T09:30:00Z`, or `2026-12-23T09:30:00-05:00`.
+    fn xmp(self) -> String {
+        let Self {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            offset_minutes,
+        } = self;
+        let mut text = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}");
+        if offset_minutes == 0 {
+            text.push('Z');
+        } else {
+            let (sign, away) = (if offset_minutes < 0 { '-' } else { '+' }, offset_minutes.unsigned_abs());
+            // Writing to a String cannot fail.
+            let _ = write!(text, "{sign}{:02}:{:02}", away / 60, away % 60);
+        }
+        text
+    }
 }
 
 /// One image, ready to be a PDF image object.
@@ -289,9 +356,15 @@ pub fn pages_to_pdf_with(pages: &[ScannedPage], options: &PdfOptions) -> Result<
             number: index + 1,
             detail,
         })?;
+        if options.conformance == PdfConformance::PdfA2b {
+            let allowed = |pixels: u32| (PDFA_MIN_SIDE..=PDFA_MAX_SIDE).contains(&(f64::from(pixels) * 72.0 / f64::from(dpi)));
+            if !(allowed(source.0) && allowed(source.1)) {
+                return Err(PdfError::PageSize { number: index + 1 });
+            }
+        }
         placed.push(Placed { image, source, dpi });
     }
-    Ok(write(&placed, &options.info))
+    Ok(write(&placed, &options.info, options.conformance))
 }
 
 /// Turn one page's bytes into an image object's data, and say how many pixels
@@ -528,6 +601,154 @@ fn pdf_string(text: &str) -> String {
     out
 }
 
+/// What every file names as its producer.
+const PRODUCER: &str = concat!("paperpath ", env!("CARGO_PKG_VERSION"));
+
+/// The sides a PDF/A-2 page may have, in points (ISO 19005-2, 6.1.13).
+const PDFA_MIN_SIDE: f64 = 3.0;
+const PDFA_MAX_SIDE: f64 = 14_400.0;
+
+/// The most UTF-16 units of text a PDF/A file is given in one string: under
+/// the 32,767 bytes PDF/A-2 allows a string (ISO 19005-2, 6.1.13), which
+/// UTF-16 with its byte order mark reaches at 16,382 units.
+const PDFA_MAX_TEXT_UNITS: usize = 16_000;
+
+/// The colour profile a PDF/A file names as its output intent: sRGB, as
+/// small as a profile gets (456 bytes; ICC version 2.1, a display profile).
+///
+/// It is `sRGB-v2-micro.icc` from Compact ICC Profiles by Clinton Ingram,
+/// <https://github.com/saucecontrol/Compact-ICC-Profiles>, unchanged
+/// (`profiles/sRGB-v2-micro.icc`, SHA-256 `0a8a33ae…dbacda7a`). The
+/// profiles there are released under CC0 1.0 Universal, a public-domain
+/// dedication with no notice to carry, and the profile's own copyright tag
+/// reads "CC0"; so it may be redistributed under this crate's licences.
+///
+/// One RGB profile serves every file. PDF/A-2 lets `DeviceRGB` be used when
+/// the output intent's profile is an RGB one, and `DeviceGray` when there is
+/// any output intent at all (ISO 19005-2, 6.2.4.3), so a file of gray pages,
+/// colour pages or both is covered by this one.
+const SRGB_PROFILE: &[u8; 456] = b"\
+        \x00\x00\x01\xc8\x6c\x63\x6d\x73\x02\x10\x00\x00\x6d\x6e\x74\x72\x52\x47\x42\x20\x58\x59\x5a\x20\
+        \x07\xe2\x00\x03\x00\x14\x00\x09\x00\x0e\x00\x1d\x61\x63\x73\x70\x4d\x53\x46\x54\x00\x00\x00\x00\
+        \x73\x61\x77\x73\x63\x74\x72\x6c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf6\xd6\
+        \x00\x01\x00\x00\x00\x00\xd3\x2d\x68\x61\x6e\x64\x9d\x91\x00\x3d\x40\x80\xb0\x3d\x40\x74\x2c\x81\
+        \x9e\xa5\x22\x8e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x09\x64\x65\x73\x63\x00\x00\x00\xf0\x00\x00\x00\x5f\
+        \x63\x70\x72\x74\x00\x00\x01\x0c\x00\x00\x00\x0c\x77\x74\x70\x74\x00\x00\x01\x18\x00\x00\x00\x14\
+        \x72\x58\x59\x5a\x00\x00\x01\x2c\x00\x00\x00\x14\x67\x58\x59\x5a\x00\x00\x01\x40\x00\x00\x00\x14\
+        \x62\x58\x59\x5a\x00\x00\x01\x54\x00\x00\x00\x14\x72\x54\x52\x43\x00\x00\x01\x68\x00\x00\x00\x60\
+        \x67\x54\x52\x43\x00\x00\x01\x68\x00\x00\x00\x60\x62\x54\x52\x43\x00\x00\x01\x68\x00\x00\x00\x60\
+        \x64\x65\x73\x63\x00\x00\x00\x00\x00\x00\x00\x05\x75\x52\x47\x42\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x74\x65\x78\x74\x00\x00\x00\x00\x43\x43\x30\x00\x58\x59\x5a\x20\x00\x00\x00\x00\
+        \x00\x00\xf3\x54\x00\x01\x00\x00\x00\x01\x16\xc9\x58\x59\x5a\x20\x00\x00\x00\x00\x00\x00\x6f\xa0\
+        \x00\x00\x38\xf2\x00\x00\x03\x8f\x58\x59\x5a\x20\x00\x00\x00\x00\x00\x00\x62\x96\x00\x00\xb7\x89\
+        \x00\x00\x18\xda\x58\x59\x5a\x20\x00\x00\x00\x00\x00\x00\x24\xa0\x00\x00\x0f\x85\x00\x00\xb6\xc4\
+        \x63\x75\x72\x76\x00\x00\x00\x00\x00\x00\x00\x2a\x00\x00\x00\x7c\x00\xf8\x01\x9c\x02\x75\x03\x83\
+        \x04\xc9\x06\x4e\x08\x12\x0a\x18\x0c\x62\x0e\xf4\x11\xcf\x14\xf6\x18\x6a\x1c\x2e\x20\x43\x24\xac\
+        \x29\x6a\x2e\x7e\x33\xeb\x39\xb3\x3f\xd6\x46\x57\x4d\x36\x54\x76\x5c\x17\x64\x1d\x6c\x86\x75\x56\
+        \x7e\x8d\x88\x2c\x92\x36\x9c\xab\xa7\x8c\xb2\xdb\xbe\x99\xca\xc7\xd7\x65\xe4\x77\xf1\xf9\xff\xff";
+
+/// `text` as a PDF/A file carries it, the same in the information
+/// dictionary and in the XMP packet: without the characters XML 1.0 has no
+/// way to write, and no longer than a PDF/A string may be.
+fn archival_text(text: &str) -> String {
+    let mut units = 0;
+    text.chars()
+        .filter(|c| matches!(c, '\t' | '\n' | '\r' | ' '..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{1_0000}'..))
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= PDFA_MAX_TEXT_UNITS
+        })
+        .collect()
+}
+
+/// `info` with each text through [`archival_text`].
+fn archival_info(info: &PdfInfo) -> PdfInfo {
+    let clean = |text: &Option<String>| text.as_deref().map(archival_text);
+    PdfInfo {
+        title: clean(&info.title),
+        author: clean(&info.author),
+        subject: clean(&info.subject),
+        keywords: clean(&info.keywords),
+        created: info.created,
+    }
+}
+
+/// `text` as XML character data. A carriage return is written as a
+/// reference, because an XML reader turns a bare one into a line feed.
+fn xml_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\r' => out.push_str("&#xD;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The XMP packet of a PDF/A-2b file: what the file is, and everything the
+/// information dictionary says, each in the property PDF/A pairs it with
+/// (ISO 19005-1, 6.7.3: the title, author and subject in Dublin Core, the
+/// keywords and producer in the PDF schema, the date in the XMP one).
+///
+/// `info` has been through [`archival_text`]. The packet's header carries
+/// no `bytes` or `encoding` attribute, which PDF/A forbids, and the packet is
+/// marked read-only: there is no padding to edit it in place.
+fn xmp_packet(info: &PdfInfo) -> String {
+    let mut out = String::from(concat!(
+        "<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n",
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n",
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n",
+        "<rdf:Description rdf:about=\"\"",
+        " xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\"",
+        " xmlns:dc=\"http://purl.org/dc/elements/1.1/\"",
+        " xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\"",
+        " xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">\n",
+        "<pdfaid:part>2</pdfaid:part>\n",
+        "<pdfaid:conformance>B</pdfaid:conformance>\n",
+    ));
+    // Writing to a String cannot fail.
+    if let Some(title) = &info.title {
+        let _ = writeln!(out, "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></dc:title>", xml_text(title));
+    }
+    if let Some(author) = &info.author {
+        let _ = writeln!(out, "<dc:creator><rdf:Seq><rdf:li>{}</rdf:li></rdf:Seq></dc:creator>", xml_text(author));
+    }
+    if let Some(subject) = &info.subject {
+        let _ = writeln!(
+            out,
+            "<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></dc:description>",
+            xml_text(subject)
+        );
+    }
+    if let Some(keywords) = &info.keywords {
+        let _ = writeln!(out, "<pdf:Keywords>{}</pdf:Keywords>", xml_text(keywords));
+    }
+    let _ = writeln!(out, "<pdf:Producer>{}</pdf:Producer>", xml_text(PRODUCER));
+    if let Some(created) = info.created {
+        let _ = writeln!(out, "<xmp:CreateDate>{}</xmp:CreateDate>", created.xmp());
+    }
+    out.push_str("</rdf:Description>\n</rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"r\"?>");
+    out
+}
+
+/// A file identifier: 128 bits worked out from every byte of `file` (FNV-1a),
+/// as 32 hexadecimal digits.
+///
+/// An identifier has only to differ between files, and this one reads no
+/// clock and draws no random number, so the same pages and options give the
+/// same file every time.
+fn file_identifier(file: &[u8]) -> String {
+    const OFFSET: u128 = 0x6C62_272E_07BB_0142_62B8_2175_6295_C58D;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013B;
+    let hash = file.iter().fold(OFFSET, |hash, byte| (hash ^ u128::from(*byte)).wrapping_mul(PRIME));
+    format!("{hash:032X}")
+}
+
 /// The document information dictionary: what [`PdfInfo`] holds, and this
 /// crate as the producer.
 fn info_dictionary(info: &PdfInfo) -> String {
@@ -546,21 +767,31 @@ fn info_dictionary(info: &PdfInfo) -> String {
     if let Some(created) = info.created {
         let _ = write!(out, " /CreationDate ({})", created.formatted());
     }
-    let _ = write!(out, " /Producer (paperpath {}) >>", env!("CARGO_PKG_VERSION"));
+    let _ = write!(out, " /Producer ({PRODUCER}) >>");
     out
 }
 
 /// Lay the images out as a PDF: a catalog, the page tree, for each page its
 /// page object, its one-line content and its image, and last the document
-/// information.
-fn write(images: &[Placed], info: &PdfInfo) -> Vec<u8> {
+/// information. A PDF/A file has its XMP packet and its colour profile
+/// between the last page and the information, and an identifier in its
+/// trailer.
+fn write(images: &[Placed], info: &PdfInfo, conformance: PdfConformance) -> Vec<u8> {
+    let archival = conformance == PdfConformance::PdfA2b;
+    let cleaned = archival.then(|| archival_info(info));
+    let info = cleaned.as_ref().unwrap_or(info);
     let mut out: Vec<u8> = Vec::new();
-    // The second line's high bytes tell transfer tools the file is binary.
-    out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+    // PDF/A-2 is a profile of PDF 1.7 and takes any header up to that one; a
+    // plain file uses nothing past 1.4. The second line's high bytes tell
+    // transfer tools the file is binary, and PDF/A asks for them.
+    out.extend_from_slice(if archival { b"%PDF-1.7\n" } else { b"%PDF-1.4\n" });
+    out.extend_from_slice(b"%\xE2\xE3\xCF\xD3\n");
     // Objects 1 and 2 are the catalog and the page tree; page n (from 0) has
     // its page object at 3 + 3n, its content at 4 + 3n and its image at 5 + 3n.
-    // The document information comes after the last page.
+    // The document information comes after the last page, or in a PDF/A file
+    // after the XMP packet and the colour profile that follow the last page.
     let count = images.len();
+    let (metadata_id, profile_id) = (3 + count * 3, 4 + count * 3);
     let mut offsets: Vec<usize> = Vec::with_capacity(3 + count * 3);
     let mut object = |out: &mut Vec<u8>, head: &str, stream: Option<&[u8]>| {
         offsets.push(out.len());
@@ -577,7 +808,14 @@ fn write(images: &[Placed], info: &PdfInfo) -> Vec<u8> {
         out.extend_from_slice(b"endobj\n");
     };
 
-    object(&mut out, "<< /Type /Catalog /Pages 2 0 R >>", None);
+    let catalog = if archival {
+        format!(
+            "<< /Type /Catalog /Pages 2 0 R /Metadata {metadata_id} 0 R /OutputIntents [ << /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB) /Info (sRGB) /DestOutputProfile {profile_id} 0 R >> ] >>"
+        )
+    } else {
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned()
+    };
+    object(&mut out, &catalog, None);
     let kids: String = (0..count).map(|page| format!("{} 0 R ", 3 + page * 3)).collect();
     object(
         &mut out,
@@ -616,8 +854,27 @@ fn write(images: &[Placed], info: &PdfInfo) -> Vec<u8> {
         );
     }
 
+    if archival {
+        // Not compressed: a tool that knows nothing of PDF can find the
+        // packet by its markers.
+        let packet = xmp_packet(info);
+        object(
+            &mut out,
+            &format!("<< /Type /Metadata /Subtype /XML /Length {} >>", packet.len()),
+            Some(packet.as_bytes()),
+        );
+        object(&mut out, &format!("<< /N 3 /Length {} >>", SRGB_PROFILE.len()), Some(SRGB_PROFILE));
+    }
     object(&mut out, &info_dictionary(info), None);
-    let info_id = 3 + count * 3;
+    let info_id = offsets.len();
+    // The same twice: the second is for a later revision of the file to
+    // change, and this is the first.
+    let identifier = if archival {
+        let id = file_identifier(&out);
+        format!(" /ID [ <{id}> <{id}> ]")
+    } else {
+        String::new()
+    };
 
     let table_at = out.len();
     let mut table = String::new();
@@ -627,7 +884,7 @@ fn write(images: &[Placed], info: &PdfInfo) -> Vec<u8> {
     }
     let _ = write!(
         table,
-        "trailer\n<< /Size {} /Root 1 0 R /Info {info_id} 0 R >>\nstartxref\n{table_at}\n%%EOF\n",
+        "trailer\n<< /Size {} /Root 1 0 R /Info {info_id} 0 R{identifier} >>\nstartxref\n{table_at}\n%%EOF\n",
         offsets.len() + 1
     );
     out.extend_from_slice(table.as_bytes());
@@ -698,7 +955,7 @@ mod tests {
     /// the document information: what a reader relies on.
     fn assert_well_formed(pdf: &[u8]) -> usize {
         let body = text(pdf);
-        assert!(body.starts_with("%PDF-1.4\n") && body.ends_with("%%EOF\n"));
+        assert!((body.starts_with("%PDF-1.4\n") || body.starts_with("%PDF-1.7\n")) && body.ends_with("%%EOF\n"));
         let table_at: usize = body
             .rsplit("startxref\n")
             .next()
@@ -722,7 +979,7 @@ mod tests {
             let expected = format!("{number} 0 obj\n");
             assert!(pdf[last..].starts_with(expected.as_bytes()), "object {number} is at its offset");
         }
-        assert!(table.contains(&format!("<< /Size {size} /Root 1 0 R /Info {} 0 R >>", size - 1)));
+        assert!(table.contains(&format!("<< /Size {size} /Root 1 0 R /Info {} 0 R", size - 1)));
         assert!(text(&pdf[last..]).contains("/Producer (paperpath "), "the last object is the information");
         size - 1
     }
@@ -1025,6 +1282,160 @@ mod tests {
         let body = text(&pdf);
         assert!(body.contains("/ColorSpace /DeviceGray"));
         assert!(body.contains("/MediaBox [0 0 72.00 72.00]"), "300 px at 300 dpi is an inch");
+    }
+
+    fn archival() -> PdfOptions {
+        PdfOptions {
+            conformance: PdfConformance::PdfA2b,
+            ..PdfOptions::default()
+        }
+    }
+
+    /// The stream of the object whose dictionary holds `marker`.
+    fn stream_of<'a>(pdf: &'a [u8], marker: &str) -> &'a [u8] {
+        let at = pdf.windows(marker.len()).position(|window| window == marker.as_bytes()).expect("the object");
+        let length_at = at + text(&pdf[at..]).find("/Length ").expect("a length") + "/Length ".len();
+        let length: usize = text(&pdf[length_at..length_at + 12]).split(' ').next().and_then(|digits| digits.parse().ok()).expect("digits");
+        let start = length_at + pdf[length_at..].windows(7).position(|window| window == b"stream\n").expect("a stream") + 7;
+        assert!(pdf[start + length..].starts_with(b"\nendstream\n"), "the length is the stream's");
+        &pdf[start..start + length]
+    }
+
+    #[test]
+    fn a_pdfa_file_says_what_it_is_and_carries_a_profile_and_an_identifier() {
+        // Colour and gray in one file: the one RGB profile covers both.
+        let pages = [page(&scanned(300, 400, true), Some(100)), page(&scanned(300, 400, false), Some(100))];
+        let pdf = pages_to_pdf_with(&pages, &archival()).unwrap();
+        // Two pages, then the packet, the profile and the information.
+        assert_eq!(assert_well_formed(&pdf), 2 + 2 * 3 + 3);
+        let body = text(&pdf);
+        assert!(body.starts_with("%PDF-1.7\n"));
+        assert!(body.contains("/ColorSpace /DeviceRGB") && body.contains("/ColorSpace /DeviceGray"));
+        assert!(body.contains(
+            "<< /Type /Catalog /Pages 2 0 R /Metadata 9 0 R /OutputIntents [ << /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB) /Info (sRGB) /DestOutputProfile 10 0 R >> ] >>"
+        ));
+
+        let packet = text(stream_of(&pdf, "9 0 obj\n<< /Type /Metadata /Subtype /XML "));
+        assert!(packet.starts_with("<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>") && packet.ends_with("<?xpacket end=\"r\"?>"));
+        assert!(packet.contains("<pdfaid:part>2</pdfaid:part>\n<pdfaid:conformance>B</pdfaid:conformance>"));
+        assert!(packet.contains(&format!("<pdf:Producer>{PRODUCER}</pdf:Producer>")) && !packet.contains("dc:title"));
+
+        // The profile is whole, and is what its own header says it is.
+        let profile = stream_of(&pdf, "10 0 obj\n<< /N 3 ");
+        assert_eq!(profile, SRGB_PROFILE);
+        assert_eq!(profile[..4], 456_u32.to_be_bytes());
+        assert_eq!((&profile[12..20], &profile[36..40]), (&b"mntrRGB "[..], &b"acsp"[..]));
+
+        // The identifier is of the content: the same file for the same
+        // pages, another for another title.
+        let identifier = |pdf: &[u8]| {
+            let body = text(pdf);
+            let (first, second) = body.rsplit("/ID [ <").next().and_then(|tail| tail.split_once("> ] >>")).and_then(|(ids, _)| ids.split_once("> <")).map(|(a, b)| (a.to_owned(), b.to_owned())).expect("an identifier");
+            assert!(first.len() == 32 && first.chars().all(|c| c.is_ascii_hexdigit()) && first == second, "{first} {second}");
+            first
+        };
+        assert_eq!(pdf, pages_to_pdf_with(&pages, &archival()).unwrap(), "byte for byte, every time");
+        let mut titled = archival();
+        titled.info.title = Some("Referral".to_owned());
+        assert_ne!(identifier(&pdf), identifier(&pages_to_pdf_with(&pages, &titled).unwrap()));
+
+        // A sheet PDF/A has no room for is refused and not written wrongly.
+        let speck = [page(&gray(300, 300), Some(100)), page(&gray(10, 300), Some(300))];
+        assert_eq!(pages_to_pdf_with(&speck, &archival()), Err(PdfError::PageSize { number: 2 }));
+        assert!(pages_to_pdf(&speck).is_ok());
+    }
+
+    #[test]
+    fn the_xmp_packet_and_the_information_say_the_same() {
+        let mut options = archival();
+        // What XML must escape, what it cannot carry at all (the bell), and
+        // letters outside ASCII and outside the first plane.
+        options.info.title = Some("Form <rev. 2> & \"draft\"\u{7} ]]>".to_owned());
+        options.info.author = Some("Zoë 🖷".to_owned());
+        options.info.subject = Some("line\nbreak\rreturn".to_owned());
+        options.info.keywords = Some("é".repeat(20_000));
+        options.info.created = PdfDate::utc(2028, 2, 29, 9, 5, 0).and_then(|date| date.at_offset(-330));
+        let pdf = pages_to_pdf_with(&[page(&gray(100, 100), Some(100))], &options).unwrap();
+        assert_well_formed(&pdf);
+        let body = text(&pdf);
+        let packet = String::from_utf8(stream_of(&pdf, "/Type /Metadata /Subtype /XML ").to_vec()).expect("UTF-8");
+
+        // The bell is in neither.
+        assert!(body.contains(r#"/Title (Form <rev. 2> & "draft" ]]>)"#));
+        assert!(packet.contains(
+            "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">Form &lt;rev. 2&gt; &amp; \"draft\" ]]&gt;</rdf:li></rdf:Alt></dc:title>"
+        ));
+        assert!(body.contains("/Author <FEFF005A006F00EB0020D83DDDB7>"));
+        assert!(packet.contains("<dc:creator><rdf:Seq><rdf:li>Zoë 🖷</rdf:li></rdf:Seq></dc:creator>"));
+        // A carriage return a reader would otherwise make a line feed.
+        assert!(body.contains("/Subject <FEFF006C0069006E0065000A0062007200650061006B000D00720065007400750072006E>"));
+        assert!(packet.contains("<rdf:li xml:lang=\"x-default\">line\nbreak&#xD;return</rdf:li></rdf:Alt></dc:description>"));
+        // Cut where a PDF/A string must end, in both.
+        assert!(body.contains(&format!("/Keywords <FEFF{}>", "00E9".repeat(PDFA_MAX_TEXT_UNITS))));
+        assert!(packet.contains(&format!("<pdf:Keywords>{}</pdf:Keywords>", "é".repeat(PDFA_MAX_TEXT_UNITS))));
+        assert!(body.contains("/CreationDate (D:20280229090500-05'30')"));
+        assert!(packet.contains("<xmp:CreateDate>2028-02-29T09:05:00-05:30</xmp:CreateDate>"));
+        assert_eq!(PdfDate::utc(2026, 12, 23, 9, 30, 0).unwrap().xmp(), "2026-12-23T09:30:00Z");
+
+        // A plain file keeps the text as it was given.
+        options.conformance = PdfConformance::Plain;
+        let plain = text(&pages_to_pdf_with(&[page(&gray(100, 100), Some(100))], &options).unwrap());
+        assert!(plain.contains("002200070020005D005D003E>") && !plain.contains("xpacket"));
+    }
+
+    #[test]
+    fn a_plain_file_is_byte_for_byte_what_it_was_before_pdfa() {
+        // Written by the commit before PDF/A output, from this same page: a
+        // one-bit PNG built by hand, so no encoder's choices are in it. Only
+        // the version in the producer, and with it where the table starts,
+        // moves from release to release.
+        const HEAD: &[u8] = b"\
+            %PDF-1.4\n\
+            %\xe2\xe3\xcf\xd3\n\
+            1 0 obj\n\
+            << /Type /Catalog /Pages 2 0 R >>\n\
+            endobj\n\
+            2 0 obj\n\
+            << /Type /Pages /Count 1 /Kids [ 3 0 R ] >>\n\
+            endobj\n\
+            3 0 obj\n\
+            << /Type /Page /Parent 2 0 R /MediaBox [0 0 288.00 72.00] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>\n\
+            endobj\n\
+            4 0 obj\n\
+            << /Length 35 >>\n\
+            stream\n\
+            q 288.00 0 0 72.00 0 0 cm /Im0 Do Q\n\
+            endstream\n\
+            endobj\n\
+            5 0 obj\n\
+            << /Type /XObject /Subtype /Image /Width 16 /Height 4 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 1 /BitsPerComponent 1 /Columns 16 >> /Length 23 >>\n\
+            stream\n\
+            x\x01\x01\x0c\x00\xf3\xff\x00\xff\xff\x00\xff\xff\x00\xff\xff\x00\xff\xff/\xdc\x07\xf9\n\
+            endstream\n\
+            endobj\n\
+            6 0 obj\n\
+            << /Title (Fixture \\(1\\)) /CreationDate (D:20261223093000Z) /Producer ";
+        const TAIL: &[u8] = b"\
+            >>\n\
+            endobj\n\
+            xref\n\
+            0 7\n\
+            0000000000 65535 f \n\
+            0000000015 00000 n \n\
+            0000000064 00000 n \n\
+            0000000123 00000 n \n\
+            0000000258 00000 n \n\
+            0000000343 00000 n \n\
+            0000000607 00000 n \n\
+            trailer\n\
+            << /Size 7 /Root 1 0 R /Info 6 0 R >>\n";
+        let mut options = PdfOptions::default();
+        options.info.title = Some("Fixture (1)".to_owned());
+        options.info.created = PdfDate::utc(2026, 12, 23, 9, 30, 0);
+        let pdf = pages_to_pdf_with(&[png_page(bilevel(16, 4), Some(4))], &options).unwrap();
+        let table_at = 713 + PRODUCER.len() - "paperpath 0.2.0".len();
+        let expected = [HEAD, format!("({PRODUCER}) ").as_bytes(), TAIL, format!("startxref\n{table_at}\n%%EOF\n").as_bytes()].concat();
+        assert_eq!(pdf.escape_ascii().to_string(), expected.escape_ascii().to_string());
     }
 
     #[test]
