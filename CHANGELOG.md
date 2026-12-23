@@ -25,6 +25,15 @@
   same bytes. A page under 3 or over 14,400 points a side is
   `PdfError::PageSize`. Files from drawn test pages and from scans pass veraPDF 1.30.4; the
   check is not automated. A plain file's bytes are unchanged.
+- `pdf`: `pages_to_pdf_with_text` writes each page's words (`PageText`,
+  `Word`: text and a rectangle in the page image's pixels, with a rotation
+  for the page) as invisible text over the image, so the file can be searched.
+  For search only. The font is Tesseract's 572-byte glyphless `pdf.ttf`
+  (Apache-2.0), embedded; a character outside the Basic Multilingual Plane
+  gets a code of its own and a ToUnicode entry. Plain and PDF/A-2b, every
+  compression mode; a page without words, and a file without any, is byte for
+  byte what it was. Checked with veraPDF 1.30.4 (PDF/A-2b), and read back
+  with pypdf, Poppler, xpdf and Ghostscript.
 - Feature `ocr-windows` and the example `windows_ocr_probe`: a trial of
   Windows' built-in text recognition (`Windows.Media.Ocr`). The feature only
   turns on the bindings the example calls; the library has no OCR.

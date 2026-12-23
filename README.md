@@ -116,7 +116,7 @@ smaller of PNG and JPEG for a large one, and `inspect_rgba` renders the same
 result small for showing first.
 
 `paperpath::pdf::pages_to_pdf` writes pages as one PDF, an image a page at the
-size its resolution says, for sending or printing. It has no text layer. A
+size its resolution says, for sending or printing. A
 page is stored as a JPEG at quality 80 where that is smaller (three colour
 pages at 300 dpi are over 20 MB lossless and about 3 MB this way); a page that
 is already a JPEG, and a one-bit page, go in as they are. `pages_to_pdf_with`
@@ -147,6 +147,20 @@ and several mixed; with and without document information, including
 non-ASCII text) and two written from 300 dpi scans passed veraPDF 1.30.4's
 PDF/A-2b profile. That check is run by hand and is not part of `cargo test`:
 validate your own output where conformance is relied on.
+
+## A searchable PDF
+
+`pdf::pages_to_pdf_with_text` takes, beside the pages, the words on each and
+where they are (`PageText`: a `Word` is its text and its rectangle in the
+page image's pixels), and writes them as invisible text over the image, so a
+PDF reader can find and select them. It works in plain and PDF/A-2b files and
+with every compression setting; a page given no words is stored exactly as
+before. The words are written in the order given, in an embedded font whose
+one glyph draws nothing (572 bytes, see the licence section), and cost about
+3.4 KB a file and 13 bytes a word.
+
+**The text is for search only.** It is whatever a recogniser made of the
+page; nothing should take a name, a date, a dose or a number from it.
 
 ## Reading a license
 
@@ -227,3 +241,15 @@ notices.
 
 Licensed under either of Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
 or MIT license ([LICENSE-MIT](LICENSE-MIT)) at your option.
+
+Two small files by others are embedded in `src/pdf.rs` and go into the PDFs
+it writes:
+
+* The glyphless font of a text layer is `tessdata/pdf.ttf` from
+  [Tesseract OCR](https://github.com/tesseract-ocr/tesseract), unchanged:
+  copyright Google Inc., licensed under the Apache License, Version 2.0, a
+  copy of which is [LICENSE-APACHE](LICENSE-APACHE). Tesseract ships no
+  NOTICE file.
+* The sRGB profile of a PDF/A file is `sRGB-v2-micro.icc` from
+  [Compact ICC Profiles](https://github.com/saucecontrol/Compact-ICC-Profiles),
+  released under CC0 1.0.

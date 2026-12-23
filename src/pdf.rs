@@ -4,8 +4,16 @@
 //! [`pages_to_pdf`] takes pages as a backend or [`crate::capture`] hands them
 //! over and writes a PDF 1.4 file; [`pages_to_pdf_with`] takes [`PdfOptions`]
 //! as well, and with [`PdfConformance::PdfA2b`] writes a PDF/A-2b file for
-//! keeping. There is no text layer: the file is what the scanner saw, for
-//! sending or printing, and it is not searchable.
+//! keeping. Either file is what the scanner saw, for sending or printing, and
+//! it is not searchable.
+//!
+//! [`pages_to_pdf_with_text`] also takes the words on each page and where
+//! they are ([`PageText`]), and writes them as invisible text over the image
+//! so that a reader can find and select them. Where the words come from is
+//! the caller's business. **The text is for
+//! finding a document and nothing else**: it is a recogniser's guess, wrong
+//! most often in exactly the digits and codes that matter, and nothing should
+//! be read out of it as a name, a date, a dose or a number.
 //!
 //! By default a page is stored as a JPEG at quality
 //! [`DEFAULT_JPEG_QUALITY`], because three colour pages at 300 dpi are over
@@ -25,9 +33,21 @@
 //! The file says what wrote it and nothing else, unless [`PdfInfo`] is filled
 //! in.
 
-use std::fmt::Write as _;
+use std::fmt::{
+    self,
+    Write as _,
+};
 
-use image::DynamicImage;
+use image::{
+    DynamicImage,
+    GrayImage,
+    ImageEncoder as _,
+    codecs::png::{
+        CompressionType,
+        FilterType,
+        PngEncoder,
+    },
+};
 use thiserror::Error;
 
 use crate::{
@@ -105,7 +125,8 @@ pub enum PdfConformance {
     /// [`PdfError::PageSize`].
     ///
     /// Level B is about how the file looks. It makes no promise that text
-    /// can be taken out of it, and there is none here to take.
+    /// can be taken out of it; the words [`pages_to_pdf_with_text`] adds are
+    /// in an embedded font, as the level asks, and promise nothing more.
     PdfA2b,
 }
 
@@ -305,6 +326,104 @@ impl PdfDate {
     }
 }
 
+/// One word on a page and where it is, for [`pages_to_pdf_with_text`].
+///
+/// The rectangle is in pixels of the page's image as it was given (before
+/// [`PdfOptions::max_dpi`] stores it with fewer), from the image's top left
+/// corner. A JPEG whose EXIF says to turn it counts as turned: the rectangle
+/// is on the picture as it is shown. The numbers are fractions because a
+/// recogniser reports fractions, and because mapping a rectangle back from a
+/// page that was straightened or made smaller to be read leaves them.
+///
+/// On a page whose text is turned ([`PageText::rotation`]) the rectangle is
+/// the word's box before that turn, placed so that its centre is where the
+/// word's centre is in the image: `width` runs the way the word reads and
+/// `height` across it.
+///
+/// `{:?}` shows the length of the text and not the text, which is whatever
+/// was on the page.
+#[derive(Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Word {
+    /// The word. Control characters are left out when it is written.
+    pub text: String,
+    /// The rectangle's left edge, in pixels from the image's left edge.
+    pub left: f32,
+    /// The rectangle's top edge, in pixels down from the image's top edge.
+    pub top: f32,
+    /// How far the word runs, in pixels.
+    pub width: f32,
+    /// How tall the word is, in pixels.
+    pub height: f32,
+    /// How sure the recogniser was, from 0 to 100, when it says: Tesseract
+    /// does, Windows' recogniser does not. The PDF writer does not read it.
+    pub confidence: Option<f32>,
+}
+
+impl Word {
+    /// A word and its rectangle, with no confidence.
+    #[must_use]
+    pub const fn new(text: String, left: f32, top: f32, width: f32, height: f32) -> Self {
+        Self {
+            text,
+            left,
+            top,
+            width,
+            height,
+            confidence: None,
+        }
+    }
+}
+
+impl fmt::Debug for Word {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Word")
+            .field("text", &format_args!("<{} bytes>", self.text.len()))
+            .field("left", &self.left)
+            .field("top", &self.top)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("confidence", &self.confidence)
+            .finish()
+    }
+}
+
+/// The words on one page, for [`pages_to_pdf_with_text`].
+///
+/// The words are written in the order they are given, and that is the order
+/// a reader copies them out in: whoever recognised the page decides the
+/// reading order.
+///
+/// `{:?}` shows how many words there are and none of them.
+#[derive(Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct PageText {
+    /// The words, in reading order.
+    pub words: Vec<Word>,
+    /// How far the text is turned on the image, in degrees clockwise from
+    /// reading left to right: 0 for an upright page, a degree or two for one
+    /// fed crooked, 180 for one fed upside down. See [`Word`] for what that
+    /// makes of each rectangle.
+    pub rotation: f32,
+}
+
+impl PageText {
+    /// Upright text.
+    #[must_use]
+    pub const fn new(words: Vec<Word>) -> Self {
+        Self { words, rotation: 0.0 }
+    }
+}
+
+impl fmt::Debug for PageText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PageText")
+            .field("words", &format_args!("<{} words>", self.words.len()))
+            .field("rotation", &self.rotation)
+            .finish()
+    }
+}
+
 /// One image, ready to be a PDF image object.
 struct Embedded {
     width: u32,
@@ -324,6 +443,8 @@ struct Placed {
     /// image may hold fewer ([`PdfOptions::max_dpi`]).
     source: (u32, u32),
     dpi: u32,
+    /// The operators that write the page's words, when it has any.
+    text: Option<String>,
 }
 
 /// Write `pages` as one PDF, in order, with [`PdfOptions::default`]: JPEG at
@@ -342,10 +463,45 @@ pub fn pages_to_pdf(pages: &[ScannedPage]) -> Result<Vec<u8>, PdfError> {
 /// [`PdfError::NoPages`] for an empty slice, and [`PdfError::Page`] for a page
 /// that is not an image this crate reads.
 pub fn pages_to_pdf_with(pages: &[ScannedPage], options: &PdfOptions) -> Result<Vec<u8>, PdfError> {
+    pages_to_pdf_with_text(pages, &[], options)
+}
+
+/// Write `pages` as one PDF as [`pages_to_pdf_with`] does, with each page's
+/// words as invisible text over its image, so that a reader can search the
+/// file and select what it finds.
+///
+/// `texts` runs alongside `pages`: the first is the first page's. A page
+/// whose entry is [`None`], or missing because `texts` is the shorter, or
+/// holds no word that can be written, is stored exactly as
+/// [`pages_to_pdf_with`] stores it; entries past the last page are ignored.
+/// When no page has text the file is byte for byte the one
+/// [`pages_to_pdf_with`] writes.
+///
+/// A word is skipped when it is empty, or when its rectangle has no size or
+/// is not made of real numbers. Any script goes in. The text is written in
+/// 16-bit codes, so a character outside Unicode's first 65,536 is given a
+/// code of its own, of which a file has 2,048: one past that many different
+/// ones is left out.
+///
+/// What it costs: about 3.4 KB once in a file that has text (the font: an
+/// empty glyph, 572 bytes, and the maps that send every character to it and
+/// back to itself), and each page's words, compressed: about 13 bytes a
+/// word, 4.7 KB for a page of 350.
+/// The text is drawn in rendering mode 3, which paints nothing. The font is
+/// embedded, which is what [`PdfConformance::PdfA2b`] asks of it.
+///
+/// The text is for search. See the module's note on what it must not be used
+/// for.
+///
+/// # Errors
+/// As [`pages_to_pdf_with`]. No text is an error.
+pub fn pages_to_pdf_with_text(pages: &[ScannedPage], texts: &[Option<PageText>], options: &PdfOptions) -> Result<Vec<u8>, PdfError> {
     if pages.is_empty() {
         return Err(PdfError::NoPages);
     }
     let mut placed = Vec::with_capacity(pages.len());
+    // The characters past the first 65,536 that the words use: see `code_of`.
+    let mut astral = Vec::new();
     for (index, page) in pages.iter().enumerate() {
         let dpi = page
             .delivered_dpi
@@ -362,9 +518,10 @@ pub fn pages_to_pdf_with(pages: &[ScannedPage], options: &PdfOptions) -> Result<
                 return Err(PdfError::PageSize { number: index + 1 });
             }
         }
-        placed.push(Placed { image, source, dpi });
+        let text = texts.get(index).and_then(Option::as_ref).and_then(|text| text_operators(text, source, dpi, &mut astral));
+        placed.push(Placed { image, source, dpi, text });
     }
-    Ok(write(&placed, &options.info, options.conformance))
+    Ok(write(&placed, &astral, &options.info, options.conformance))
 }
 
 /// Turn one page's bytes into an image object's data, and say how many pixels
@@ -565,6 +722,257 @@ fn png_as_it_is(bytes: &[u8]) -> Option<Embedded> {
         ),
         data,
     })
+}
+
+/// The font every text layer is written in: a TrueType font of 572 bytes
+/// with one glyph that draws nothing and is half as wide as it is tall.
+///
+/// It is `tessdata/pdf.ttf` (`GlyphLessFont`) from Tesseract OCR,
+/// <https://github.com/tesseract-ocr/tesseract/blob/main/tessdata/pdf.ttf>,
+/// unchanged (SHA-256
+/// `c7845420925a23d88ed830a63957b8af85a66a8daf8d9fc90e843673b2ef1a59`), which
+/// is what Tesseract's own PDF output embeds. Tesseract is licensed under the
+/// Apache License, Version 2.0; the same bytes are in its `src/api/pdf_ttf.h`
+/// under the header "(C) Copyright 2020, Google Inc. Licensed under the
+/// Apache License, Version 2.0". That licence allows redistribution inside
+/// this crate under either of its own; a copy of it is this crate's
+/// `LICENSE-APACHE`, the README's licence section says where the font came
+/// from, and Tesseract has no NOTICE file to carry.
+///
+/// Why a font at all: PDF has no text without one, and PDF/A wants it
+/// embedded. Why this one: every character is sent to its one empty glyph
+/// ([`cid_to_gid_map`]), so a few hundred bytes serve every script, and its
+/// advance of half an em is what [`text_operators`] stretches to a word's
+/// width.
+const GLYPHLESS_FONT: &[u8; 572] = b"\
+        \x00\x01\x00\x00\x00\x0a\x00\x80\x00\x03\x00\x20\x4f\x53\x2f\x32\x56\xde\xc8\x94\x00\x00\x01\x28\
+        \x00\x00\x00\x60\x63\x6d\x61\x70\x00\x0a\x00\x34\x00\x00\x01\x90\x00\x00\x00\x1e\x67\x6c\x79\x66\
+        \x15\x22\x41\x24\x00\x00\x01\xb8\x00\x00\x00\x18\x68\x65\x61\x64\x0b\x78\xf1\x65\x00\x00\x00\xac\
+        \x00\x00\x00\x36\x68\x68\x65\x61\x0c\x02\x04\x02\x00\x00\x00\xe4\x00\x00\x00\x24\x68\x6d\x74\x78\
+        \x04\x00\x00\x00\x00\x00\x01\x88\x00\x00\x00\x08\x6c\x6f\x63\x61\x00\x0c\x00\x00\x00\x00\x01\xb0\
+        \x00\x00\x00\x06\x6d\x61\x78\x70\x00\x04\x00\x05\x00\x00\x01\x08\x00\x00\x00\x20\x6e\x61\x6d\x65\
+        \xf2\xeb\x16\xda\x00\x00\x01\xd0\x00\x00\x00\x4b\x70\x6f\x73\x74\x00\x01\x00\x01\x00\x00\x02\x1c\
+        \x00\x00\x00\x20\x00\x01\x00\x00\x00\x01\x00\x00\xb0\x94\x71\x10\x5f\x0f\x3c\xf5\x04\x07\x08\x00\
+        \x00\x00\x00\x00\xcf\x9a\xfc\x6e\x00\x00\x00\x00\xd4\xc3\xa7\xf2\x00\x00\x00\x00\x04\x00\x08\x00\
+        \x00\x00\x00\x10\x00\x02\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x08\x00\xff\xff\x00\x00\x04\x00\
+        \x00\x00\x00\x00\x04\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\
+        \x00\x01\x00\x00\x00\x02\x00\x04\x00\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x01\x90\x00\x05\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05\x00\x01\x00\x01\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x47\x4f\x4f\x47\x00\x40\
+        \x00\x00\x00\x00\x00\x01\xff\xff\x00\x00\x00\x01\x00\x01\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x02\x00\x01\x00\x00\
+        \x00\x00\x00\x14\x00\x03\x00\x00\x00\x00\x00\x14\x00\x06\x00\x0a\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x0c\x00\x00\x00\x01\x00\x00\x00\x00\x04\x00\x08\x00\x00\x03\x00\x00\x31\x21\
+        \x11\x21\x04\x00\xfc\x00\x08\x00\x00\x00\x00\x03\x00\x2a\x00\x00\x00\x03\x00\x00\x00\x05\x00\x16\
+        \x00\x00\x00\x01\x00\x00\x00\x00\x00\x05\x00\x0b\x00\x16\x00\x03\x00\x01\x04\x09\x00\x05\x00\x16\
+        \x00\x00\x00\x56\x00\x65\x00\x72\x00\x73\x00\x69\x00\x6f\x00\x6e\x00\x20\x00\x31\x00\x2e\x00\x30\
+        \x56\x65\x72\x73\x69\x6f\x6e\x20\x31\x2e\x30\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+
+/// Six objects make the font: see [`font_objects`].
+const FONT_OBJECTS: usize = 6;
+
+/// The glyphless font's advance, in thousandths of its size: the `/DW` of
+/// the font dictionary, and what the font's own `hmtx` table says (1024 of
+/// 2048 units).
+const GLYPH_ADVANCE: u16 = 500;
+
+/// The most characters one word is written with; the rest of a longer one is
+/// left out. Nothing a recogniser calls a word is near it, and it keeps a
+/// string inside the length PDF/A allows.
+const MAX_WORD_CODES: usize = 4_000;
+
+/// `bytes` as a stream's dictionary entries and data, deflated.
+///
+/// This crate has a deflate encoder only inside its PNG encoder, so the bytes
+/// are encoded as one row of a gray PNG and that PNG's compressed data is
+/// lifted out, as [`png_as_it_is`] lifts a page's. The entries tell a reader
+/// to undo PNG's row filter (here "none", one byte before the row), after
+/// which it has exactly `bytes`. [`None`] when the encoder refuses, and then
+/// the caller stores the bytes as they are.
+fn deflated(bytes: &[u8]) -> Option<(String, Vec<u8>)> {
+    let width = u32::try_from(bytes.len()).ok().filter(|width| *width > 0)?;
+    let row = GrayImage::from_raw(width, 1, bytes.to_vec())?;
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Default, FilterType::NoFilter)
+        .write_image(row.as_raw(), width, 1, image::ExtendedColorType::L8)
+        .ok()?;
+    let lifted = png_as_it_is(&png)?;
+    Some((format!("{} /Length {}", lifted.filter, lifted.data.len()), lifted.data))
+}
+
+/// A stream object's dictionary and data for `bytes`, deflated when that can
+/// be done, with `entries` first in the dictionary.
+fn stream_object(entries: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+    match deflated(bytes) {
+        Some((filter, data)) => (format!("<< {entries}{filter} >>"), data),
+        None => (format!("<< {entries}/Length {} >>", bytes.len()), bytes.to_vec()),
+    }
+}
+
+/// The map from character to glyph: every one of the 65,536 codes to glyph
+/// 1, two bytes each. Glyph 1 and not 0 because Acrobat would not copy text
+/// set in glyph 0, as the notes in Tesseract's `pdfrenderer.cpp` record.
+fn cid_to_gid_map() -> Vec<u8> {
+    [0, 1].repeat(1 << 16)
+}
+
+/// The first of the codes given to characters that do not fit in sixteen
+/// bits, and how many there are: the 2,048 that Unicode keeps for the halves
+/// of surrogate pairs, which no character has for its own.
+const ASTRAL_CODES: u16 = 0xD800;
+const ASTRAL_CODE_COUNT: usize = 0x800;
+
+/// The two-byte code `c` is written as, or [`None`] when there is none left
+/// for it.
+///
+/// A character in Unicode's first 65,536 is its own code. Any other is
+/// given the next free one from [`ASTRAL_CODES`], kept in `astral` in the
+/// order they were first met, and [`to_unicode_map`] says which character
+/// each stands for. Tesseract writes such a character as its two UTF-16
+/// halves, each a code that maps to itself; of three readers tried, only
+/// one put the halves back together.
+fn code_of(c: char, astral: &mut Vec<char>) -> Option<u16> {
+    if let Ok(code) = u16::try_from(u32::from(c)) {
+        return Some(code);
+    }
+    let index = astral.iter().position(|known| *known == c).or_else(|| {
+        (astral.len() < ASTRAL_CODE_COUNT).then(|| {
+            astral.push(c);
+            astral.len() - 1
+        })
+    })?;
+    u16::try_from(index).ok().map(|index| ASTRAL_CODES + index)
+}
+
+/// The map from code back to character, which is what makes the text
+/// searchable: a code is the character it stands for, and each code handed
+/// out by [`code_of`] is the character in `astral` it was handed out for,
+/// written as UTF-16.
+///
+/// One range a high byte, because a range may only count up in its last
+/// byte (ISO 32000-1, 9.10.3), in blocks of at most a hundred.
+fn to_unicode_map(astral: &[char]) -> String {
+    let mut out = String::from(concat!(
+        "/CIDInit /ProcSet findresource begin\n",
+        "12 dict begin\n",
+        "begincmap\n",
+        "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n",
+        "/CMapName /Adobe-Identity-UCS def\n",
+        "/CMapType 2 def\n",
+        "1 begincodespacerange\n",
+        "<0000> <FFFF>\n",
+        "endcodespacerange\n",
+    ));
+    // Writing to a String cannot fail.
+    let own: Vec<u16> = (0..=0xFF).filter(|high| !(0xD8..=0xDF).contains(high)).collect();
+    for block in own.chunks(100) {
+        let _ = writeln!(out, "{} beginbfrange", block.len());
+        for high in block {
+            let _ = writeln!(out, "<{high:02X}00> <{high:02X}FF> <{high:02X}00>");
+        }
+        out.push_str("endbfrange\n");
+    }
+    let mut code = ASTRAL_CODES;
+    for block in astral.chunks(100) {
+        let _ = writeln!(out, "{} beginbfchar", block.len());
+        for c in block {
+            let _ = write!(out, "<{code:04X}> <");
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                let _ = write!(out, "{unit:04X}");
+            }
+            out.push_str(">\n");
+            code = code.saturating_add(1);
+        }
+        out.push_str("endbfchar\n");
+    }
+    out.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    out
+}
+
+/// A number for a content stream, to at most `places` places: no zeros
+/// are written after the last digit that says something, and nothing is
+/// "-0".
+fn number(value: f64, places: usize) -> String {
+    let text = format!("{value:.places$}");
+    let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
+    if matches!(text, "-0" | "") { "0".to_owned() } else { text.to_owned() }
+}
+
+/// The operators that write `text`'s words over a page of `source` pixels
+/// at `dpi`, or [`None`] when no word can be written.
+///
+/// Each word is one line: its size (when that changes), how far it is
+/// stretched, where it starts, and its characters as hexadecimal codes
+/// ([`code_of`]), so that nothing in a word needs escaping. The font's glyph is half as wide as
+/// the font is tall and stands on the baseline, so a word set at the size of
+/// its rectangle's height, from the rectangle's bottom left corner, is
+/// stretched (`Tz`) until its characters are as wide as the rectangle: what
+/// a reader highlights is then the rectangle. A space follows every word but
+/// the last, outside the rectangle, for readers that copy text as it is
+/// written and do not work spaces out from positions.
+///
+/// Pixels become points by the page's resolution and not by the stored
+/// image's size, so a page stored smaller ([`PdfOptions::max_dpi`]) has its
+/// words in the same places. The page's origin is its bottom left corner, so
+/// heights are measured down from the top.
+fn text_operators(text: &PageText, source: (u32, u32), dpi: u32, astral: &mut Vec<char>) -> Option<String> {
+    let scale = 72.0 / f64::from(dpi);
+    let page_height = f64::from(source.1) * scale;
+    let rotation = if text.rotation.is_finite() { f64::from(text.rotation) } else { 0.0 };
+    // The way the words read, and the way their tops point, on a page whose
+    // y runs up: clockwise on the image is clockwise here.
+    let (sin, cos) = rotation.to_radians().sin_cos();
+    let matrix = if rotation == 0.0 {
+        "1 0 0 1".to_owned()
+    } else {
+        format!("{0} {1} {2} {0}", number(cos, 5), number(-sin, 5), number(sin, 5))
+    };
+
+    let mut out = String::new();
+    let mut size_set = String::new();
+    let mut words = text
+        .words
+        .iter()
+        .filter_map(|word| {
+            let real = [word.left, word.top, word.width, word.height].iter().all(|value| value.is_finite());
+            if !(real && word.width > 0.0 && word.height > 0.0) {
+                return None;
+            }
+            let codes: Vec<u16> = word.text.chars().filter(|c| !c.is_control()).filter_map(|c| code_of(c, astral)).take(MAX_WORD_CODES).collect();
+            (!codes.is_empty()).then_some((word, codes))
+        })
+        .peekable();
+    while let Some((word, codes)) = words.next() {
+        let (width, height) = (f64::from(word.width) * scale, f64::from(word.height) * scale);
+        let centre_x = (f64::from(word.left) + f64::from(word.width) / 2.0) * scale;
+        let centre_y = page_height - (f64::from(word.top) + f64::from(word.height) / 2.0) * scale;
+        // From the centre, half the width back along the reading direction
+        // and half the height down from the tops' direction.
+        let start_x = centre_x - width / 2.0 * cos - height / 2.0 * sin;
+        let start_y = centre_y + width / 2.0 * sin - height / 2.0 * cos;
+        let size = number(height, 2);
+        // A rectangle under a two-hundredth of a point tall has no size left.
+        if size == "0" {
+            continue;
+        }
+        let Ok(count) = u32::try_from(codes.len()) else {
+            continue;
+        };
+        let natural = f64::from(count) * height * f64::from(GLYPH_ADVANCE) / 1000.0;
+        // Writing to a String cannot fail.
+        if size != size_set {
+            let _ = write!(out, "/F1 {size} Tf ");
+            size_set = size;
+        }
+        let _ = write!(out, "{} Tz {matrix} {} {} Tm <", number(100.0 * width / natural, 2), number(start_x, 2), number(start_y, 2));
+        for code in codes {
+            let _ = write!(out, "{code:04X}");
+        }
+        out.push_str(if words.peek().is_some() { "0020> Tj\n" } else { "> Tj\n" });
+    }
+    (!out.is_empty()).then(|| format!("BT\n3 Tr\n{out}ET"))
 }
 
 /// A length in PDF points (1/72 in) for `pixels` at `dpi`, to two places.
@@ -771,12 +1179,65 @@ fn info_dictionary(info: &PdfInfo) -> String {
     out
 }
 
+/// A page's content stream: the line that draws its image, as it is, and for
+/// a page with words that line and the words after it, deflated.
+fn page_content(image: String, text: Option<&str>) -> (String, Vec<u8>) {
+    match text {
+        Some(text) => stream_object("", format!("{image}\n{text}\n").as_bytes()),
+        None => (format!("<< /Length {} >>", image.len()), image.into_bytes()),
+    }
+}
+
+/// The font's six objects, the first of which is numbered `font_id`, as
+/// Tesseract's PDF output builds them: a composite font whose two-byte codes
+/// are used as they are (Identity-H), the TrueType font with one glyph that
+/// descends from it, the map from code to glyph, the map from code to
+/// character, the font's description (fixed pitch and symbolic; its box is
+/// the one glyph's) and the font file.
+fn font_objects(font_id: usize, astral: &[char]) -> [(String, Option<Vec<u8>>); FONT_OBJECTS] {
+    let (glyphs, glyph_data) = stream_object("", &cid_to_gid_map());
+    let (characters, character_data) = stream_object("", to_unicode_map(astral).as_bytes());
+    [
+        (
+            format!(
+                "<< /Type /Font /Subtype /Type0 /BaseFont /GlyphLessFont /Encoding /Identity-H /DescendantFonts [ {} 0 R ] /ToUnicode {} 0 R >>",
+                font_id + 1,
+                font_id + 3
+            ),
+            None,
+        ),
+        (
+            format!(
+                "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /GlyphLessFont /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {} 0 R /CIDToGIDMap {} 0 R /DW {GLYPH_ADVANCE} >>",
+                font_id + 4,
+                font_id + 2
+            ),
+            None,
+        ),
+        (glyphs, Some(glyph_data)),
+        (characters, Some(character_data)),
+        (
+            format!(
+                "<< /Type /FontDescriptor /FontName /GlyphLessFont /Flags 5 /FontBBox [ 0 0 {GLYPH_ADVANCE} 1000 ] /ItalicAngle 0 /Ascent 1000 /Descent -1 /CapHeight 1000 /StemV 80 /FontFile2 {} 0 R >>",
+                font_id + 5
+            ),
+            None,
+        ),
+        (format!("<< /Length1 {0} /Length {0} >>", GLYPHLESS_FONT.len()), Some(GLYPHLESS_FONT.to_vec())),
+    ]
+}
+
 /// Lay the images out as a PDF: a catalog, the page tree, for each page its
-/// page object, its one-line content and its image, and last the document
-/// information. A PDF/A file has its XMP packet and its colour profile
-/// between the last page and the information, and an identifier in its
-/// trailer.
-fn write(images: &[Placed], info: &PdfInfo, conformance: PdfConformance) -> Vec<u8> {
+/// page object, its content and its image, and last the document
+/// information. A file with text has the font's six objects after the last
+/// page: the font as the pages name it, the font that descends from it, the
+/// map from code to glyph, the map from code to character, the font's
+/// description and the font file. A PDF/A file has its XMP packet and its
+/// colour profile before the information, and an identifier in its trailer.
+///
+/// A page without text has the one line of content it always had. A page
+/// with text has the same line and its words after it, deflated.
+fn write(images: &[Placed], astral: &[char], info: &PdfInfo, conformance: PdfConformance) -> Vec<u8> {
     let archival = conformance == PdfConformance::PdfA2b;
     let cleaned = archival.then(|| archival_info(info));
     let info = cleaned.as_ref().unwrap_or(info);
@@ -788,10 +1249,14 @@ fn write(images: &[Placed], info: &PdfInfo, conformance: PdfConformance) -> Vec<
     out.extend_from_slice(b"%\xE2\xE3\xCF\xD3\n");
     // Objects 1 and 2 are the catalog and the page tree; page n (from 0) has
     // its page object at 3 + 3n, its content at 4 + 3n and its image at 5 + 3n.
-    // The document information comes after the last page, or in a PDF/A file
-    // after the XMP packet and the colour profile that follow the last page.
+    // Then the font's objects, when any page has text; then, in a PDF/A file,
+    // the XMP packet and the colour profile; and last the document
+    // information.
     let count = images.len();
-    let (metadata_id, profile_id) = (3 + count * 3, 4 + count * 3);
+    let font_id = 3 + count * 3;
+    let has_text = images.iter().any(|placed| placed.text.is_some());
+    let metadata_id = font_id + if has_text { FONT_OBJECTS } else { 0 };
+    let profile_id = metadata_id + 1;
     let mut offsets: Vec<usize> = Vec::with_capacity(3 + count * 3);
     let mut object = |out: &mut Vec<u8>, head: &str, stream: Option<&[u8]>| {
         offsets.push(out.len());
@@ -822,23 +1287,21 @@ fn write(images: &[Placed], info: &PdfInfo, conformance: PdfConformance) -> Vec<
         &format!("<< /Type /Pages /Count {count} /Kids [ {}] >>", kids),
         None,
     );
-    for (page, Placed { image, source, dpi }) in images.iter().enumerate() {
+    for (page, Placed { image, source, dpi, text }) in images.iter().enumerate() {
         let (content_id, image_id) = (4 + page * 3, 5 + page * 3);
         let (width, height) = (points(source.0, *dpi), points(source.1, *dpi));
+        let font = if text.is_some() { format!(" /Font << /F1 {font_id} 0 R >>") } else { String::new() };
         object(
             &mut out,
             &format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Resources << /XObject << /Im0 {image_id} 0 R >> >> /Contents {content_id} 0 R >>"
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Resources << /XObject << /Im0 {image_id} 0 R >>{font} >> /Contents {content_id} 0 R >>"
             ),
             None,
         );
         // The image is one unit square; the matrix stretches it over the page.
         let content = format!("q {width} 0 0 {height} 0 0 cm /Im0 Do Q");
-        object(
-            &mut out,
-            &format!("<< /Length {} >>", content.len()),
-            Some(content.as_bytes()),
-        );
+        let (head, data) = page_content(content, text.as_deref());
+        object(&mut out, &head, Some(&data));
         object(
             &mut out,
             &format!(
@@ -852,6 +1315,10 @@ fn write(images: &[Placed], info: &PdfInfo, conformance: PdfConformance) -> Vec<
             ),
             Some(&image.data),
         );
+    }
+
+    for (head, stream) in has_text.then(|| font_objects(font_id, astral)).into_iter().flatten() {
+        object(&mut out, &head, stream.as_deref());
     }
 
     if archival {
@@ -1436,6 +1903,187 @@ mod tests {
         let table_at = 713 + PRODUCER.len() - "paperpath 0.2.0".len();
         let expected = [HEAD, format!("({PRODUCER}) ").as_bytes(), TAIL, format!("startxref\n{table_at}\n%%EOF\n").as_bytes()].concat();
         assert_eq!(pdf.escape_ascii().to_string(), expected.escape_ascii().to_string());
+    }
+
+    /// A stream this crate deflated, inflated: its data is a one-row gray
+    /// PNG's, so a PNG is put back round it and decoded.
+    fn inflated(pdf: &[u8], marker: &str) -> Vec<u8> {
+        let at = pdf.windows(marker.len()).position(|window| window == marker.as_bytes()).expect("the object");
+        let head = text(&pdf[at..]);
+        let head = head.split("stream\n").next().unwrap();
+        assert!(head.contains("/Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 1 /BitsPerComponent 8 /Columns "), "{head}");
+        let columns: u32 = head.split("/Columns ").nth(1).and_then(|rest| rest.split(' ').next()).and_then(|digits| digits.parse().ok()).expect("columns");
+        image_ops::decode(&png(8, columns, 1, stream_of(pdf, marker))).expect("a PNG's data").to_luma8().into_raw()
+    }
+
+    /// What a reader copies out of a page: each string in its content, its
+    /// codes sent through the file's own code-to-character map.
+    fn copied_out(pdf: &[u8], content_marker: &str, map_marker: &str) -> Vec<String> {
+        let map = String::from_utf8(inflated(pdf, map_marker)).unwrap();
+        let hex = |digits: &str| -> Vec<u16> { digits.as_bytes().chunks(4).map(|unit| u16::from_str_radix(std::str::from_utf8(unit).unwrap(), 16).unwrap()).collect() };
+        let mut ranges = Vec::new();
+        let mut singles = Vec::new();
+        for line in map.lines().filter(|line| line.starts_with('<')) {
+            let fields: Vec<Vec<u16>> = line.split(['<', '>', ' ']).filter(|field| !field.is_empty()).map(hex).collect();
+            match fields.as_slice() {
+                [first, last, to] => ranges.push((first[0], last[0], to[0])),
+                [code, to] if map.contains("beginbfchar") => singles.push((code[0], to.clone())),
+                _ => {}
+            }
+        }
+        let content = String::from_utf8(inflated(pdf, content_marker)).unwrap();
+        content
+            .lines()
+            .filter_map(|line| line.strip_suffix("> Tj"))
+            .map(|line| {
+                let mut units = Vec::new();
+                for code in hex(line.rsplit('<').next().unwrap()) {
+                    if let Some((_, to)) = singles.iter().find(|(from, _)| *from == code) {
+                        units.extend_from_slice(to);
+                    } else {
+                        let (first, _, to) = ranges.iter().find(|(first, last, _)| (*first..=*last).contains(&code)).expect("every code is mapped");
+                        units.push(to + (code - first));
+                    }
+                }
+                String::from_utf16(&units).expect("whole characters")
+            })
+            .collect()
+    }
+
+    fn words(texts: &[&str]) -> PageText {
+        let mut left = 10.0;
+        PageText::new(
+            texts
+                .iter()
+                .map(|word| {
+                    left += 40.0;
+                    Word::new((*word).to_owned(), left - 40.0, 20.0, 30.0, 10.0)
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn words_are_written_as_invisible_text_in_an_embedded_font() {
+        // 72 points square; one word 20 px by 10, its top left at (10, 20).
+        let pages = [page(&gray(100, 100), Some(100)), page(&gray(100, 100), Some(100))];
+        let texts = [Some(PageText::new(vec![Word::new("Hi".to_owned(), 10.0, 20.0, 20.0, 10.0)])), None];
+        for (options, extra) in [(PdfOptions::default(), 0), (lossless(), 0), (archival(), 2)] {
+            let pdf = pages_to_pdf_with_text(&pages, &texts, &options).unwrap();
+            // Two pages, the font's six objects, the information.
+            assert_eq!(assert_well_formed(&pdf), 2 + 2 * 3 + 6 + extra + 1);
+            let body = text(&pdf);
+            assert!(body.contains("/Resources << /XObject << /Im0 5 0 R >> /Font << /F1 9 0 R >> >> /Contents 4 0 R >>"));
+            assert!(body.contains("/Resources << /XObject << /Im0 8 0 R >> >> /Contents 7 0 R >>"), "no font for a page without words");
+            // The image's line as ever; then 7.2 points tall on a baseline
+            // 30 px down, two characters stretched over 14.4 points.
+            assert_eq!(
+                String::from_utf8(inflated(&pdf, "\n4 0 obj\n")).unwrap(),
+                "q 72.00 0 0 72.00 0 0 cm /Im0 Do Q\nBT\n3 Tr\n/F1 7.2 Tf 200 Tz 1 0 0 1 7.2 50.4 Tm <00480069> Tj\nET\n"
+            );
+            assert!(body.contains("7 0 obj\n<< /Length 34 >>\nstream\nq 72.00 0 0 72.00 0 0 cm /Im0 Do Q\nendstream"));
+
+            assert!(body.contains("9 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /GlyphLessFont /Encoding /Identity-H /DescendantFonts [ 10 0 R ] /ToUnicode 12 0 R >>"));
+            assert!(body.contains("/Subtype /CIDFontType2 /BaseFont /GlyphLessFont") && body.contains("/FontDescriptor 13 0 R /CIDToGIDMap 11 0 R /DW 500 >>"));
+            // Every code to glyph 1.
+            let glyphs = inflated(&pdf, "\n11 0 obj\n");
+            assert!(glyphs.len() == 131_072 && glyphs.chunks(2).all(|glyph| glyph == [0, 1]));
+            // The font file is whole, and is the TrueType font its tables
+            // say: ten of them, one glyph past the missing one, whose advance
+            // is 1024 in an em of 2048, the /DW of 500.
+            let font = stream_of(&pdf, "14 0 obj\n<< /Length1 572 ");
+            assert_eq!(font, GLYPHLESS_FONT);
+            assert_eq!((&font[..6], &font[0x108..0x10E]), (&[0, 1, 0, 0, 0, 10][..], &[0, 1, 0, 0, 0, 2][..]), "TrueType, ten tables; two glyphs");
+            assert_eq!((&font[0xBE..0xC0], &font[0x18C..0x18E]), (&[0x08, 0x00][..], &[0x04, 0x00][..]), "units per em; glyph 1's advance");
+            assert!(body.contains("/FontFile2 14 0 R >>"));
+            if extra == 2 {
+                assert!(body.contains("/Metadata 15 0 R") && body.contains("/DestOutputProfile 16 0 R"));
+            }
+            assert_eq!(pdf, pages_to_pdf_with_text(&pages, &texts, &options).unwrap(), "byte for byte, every time");
+        }
+    }
+
+    #[test]
+    fn what_is_written_is_what_a_reader_copies_out() {
+        // Accents, what a PDF string would need escaped, three more scripts,
+        // and two characters past the first 65,536, one of them twice.
+        let given = ["Zoë", r"(rev.\2)", "<a&b>", "Ελληνικά", "кириллица", "日本語", "🖷", "a𝒜🖷"];
+        let mut text = words(&given);
+        // A line end and a bell inside a word are left out of it.
+        text.words[0].text = "Z\no\u{7}ë".to_owned();
+        let source = [page(&gray(400, 100), Some(100))];
+        for options in [PdfOptions::default(), archival()] {
+            let pdf = pages_to_pdf_with_text(&source, &[Some(text.clone())], &options).unwrap();
+            assert_well_formed(&pdf);
+            assert_eq!(copied_out(&pdf, "\n4 0 obj\n", "\n9 0 obj\n"), given.map(|word| if word == "a𝒜🖷" { word.to_owned() } else { format!("{word} ") }));
+            let map = String::from_utf8(inflated(&pdf, "\n9 0 obj\n")).unwrap();
+            assert!(map.contains("2 beginbfchar\n<D800> <D83DDDB7>\n<D801> <D835DC9C>\nendbfchar\n"), "one code a character, in the order met");
+            assert!(map.contains("<D700> <D7FF> <D700>\n<E000> <E0FF> <E000>\n") && !map.contains("<D800> <D8FF>"));
+            let content = String::from_utf8(inflated(&pdf, "\n4 0 obj\n")).unwrap();
+            assert!(content.contains("<0028007200650076002E005C003200290020> Tj"), "nothing to escape in hexadecimal");
+            assert!(content.ends_with("<0061D801D800> Tj\nET\n"));
+        }
+        // Nothing prints the words.
+        let shown = format!("{text:?} {:?}", text.words[1]);
+        assert!(shown.contains("<8 words>") && shown.contains("<8 bytes>") && !shown.contains("rev"), "{shown}");
+    }
+
+    #[test]
+    fn a_page_without_words_is_the_file_it_always_was() {
+        let pages = [page(&scanned(300, 400, true), Some(100)), page(&gray(100, 100), Some(100))];
+        // Nothing that can be written: no text, text that is only control
+        // characters, a rectangle with no size, one that is not a number,
+        // and one too small to have a size in points.
+        let mut unwritable = words(&["", "\n", "flat", "thin", "nowhere", "speck"]);
+        unwritable.words[2].height = 0.0;
+        unwritable.words[3].width = -4.0;
+        unwritable.words[4].left = f32::NAN;
+        unwritable.words[5].height = 0.001;
+        for options in [PdfOptions::default(), lossless(), archival()] {
+            let plain = pages_to_pdf_with(&pages, &options).unwrap();
+            for texts in [vec![], vec![None, None, None], vec![Some(PageText::default())], vec![None, Some(unwritable.clone())]] {
+                assert_eq!(pages_to_pdf_with_text(&pages, &texts, &options).unwrap(), plain);
+            }
+            // And the words on one page change nothing about the other.
+            let one = pages_to_pdf_with_text(&pages, &[None, Some(words(&["word"]))], &options).unwrap();
+            assert_eq!(stream_of(&one, "5 0 obj\n"), stream_of(&plain, "5 0 obj\n"));
+            assert!(text(&one).contains("4 0 obj\n<< /Length 36 >>\nstream\nq 216.00 0 0 288.00 0 0 cm /Im0 Do Q\nendstream"));
+        }
+    }
+
+    #[test]
+    fn words_stay_where_they_were_on_a_page_stored_smaller_or_turned() {
+        // Two inches by one at 600 dpi; the word's rectangle is in those
+        // pixels however many are stored.
+        let source = [page(&scanned(1200, 600, false), Some(600))];
+        let word = Word::new("word".to_owned(), 300.0, 150.0, 400.0, 100.0);
+        let content = |max_dpi, rotation| {
+            let options = PdfOptions { max_dpi, ..PdfOptions::default() };
+            let text = PageText { words: vec![word.clone()], rotation };
+            let pdf = pages_to_pdf_with_text(&source, &[Some(text)], &options).unwrap();
+            assert_eq!(text_of_width(&pdf), if max_dpi.is_some() { 600 } else { 1200 });
+            String::from_utf8(inflated(&pdf, "\n4 0 obj\n")).unwrap()
+        };
+        let upright = content(None, 0.0);
+        // 12 points tall, 48 wide over four characters; from 36 points in
+        // and 30 up from the bottom of a 72 point page.
+        assert!(upright.contains("/F1 12 Tf 200 Tz 1 0 0 1 36 42 Tm <0077006F00720064> Tj"), "{upright}");
+        assert_eq!(content(Some(300), 0.0), upright);
+
+        // Turned about its own centre, (60, 48) in points: reading down from
+        // the top with its feet to the left, reading right to left from the
+        // far corner, and reading up.
+        assert!(content(None, 90.0).contains("200 Tz 0 -1 1 0 54 72 Tm"), "{}", content(None, 90.0));
+        assert!(content(None, 180.0).contains("200 Tz -1 0 0 -1 84 54 Tm"), "{}", content(None, 180.0));
+        assert!(content(None, 270.0).contains("200 Tz 0 1 -1 0 66 24 Tm"), "{}", content(None, 270.0));
+        // A degree and a half of skew moves the start a little and tilts
+        // the line.
+        assert!(content(None, 1.5).contains("200 Tz 0.99966 -0.02618 0.02618 0.99966 35.85 42.63 Tm"), "{}", content(None, 1.5));
+    }
+
+    /// The width the first image in `pdf` is stored with.
+    fn text_of_width(pdf: &[u8]) -> u32 {
+        text(pdf).split("/Subtype /Image /Width ").nth(1).and_then(|rest| rest.split(' ').next()).and_then(|digits| digits.parse().ok()).expect("an image")
     }
 
     #[test]
