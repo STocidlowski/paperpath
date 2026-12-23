@@ -1,6 +1,6 @@
 [package]
 name = "paperpath"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Drive document scanners directly: WIA 2.0 and TWAIN on Windows, SANE (scanimage) on Linux, behind one small blocking trait."
 license = "MIT OR Apache-2.0"

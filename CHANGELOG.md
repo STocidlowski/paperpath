@@ -1,18 +1,34 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-22)
 
-New modules; nothing in 0.1.0 was removed. The API is still moving.
+New modules, and breaking changes to 0.1.0: `ScannerBackend` gained
+`acquire_cancellable`, `ScanError` gained `Cancelled`, and what `image_ops`
+measures as print changed. The API is still moving.
 
 - `capture`: `prepare` turns an acquisition's frames into pages worth keeping
   (backing, trim, skew and orientation offers, blank-side measure, whitening
   decision, thumbnails).
-- `license` (optional feature): PDF417 and AAMVA; a card's sides are stored
-  upright from the barcode read and its picture is taken from the face.
+  - A card that went through crooked is straightened from its edges
+    (`image_ops::estimate_edge_skew`) and trimmed again.
+  - A two-sided card whose barcode was read is delivered face first,
+    whichever way up it was fed.
+  - A document trimmed against a toned backing has the backing left inside
+    its box painted white (`image_ops::clear_backing_residue`).
+  - `ink_fraction` leaves out backing along a page's edges: on two measured
+    blank sides that residue alone read 1.5% and 3.1% against the 2%
+    threshold.
+- `license` (optional feature): PDF417 and AAMVA. A card's sides are stored
+  upright from the barcode read, its picture is taken from the face, and the
+  barcode is tried at each quarter turn.
 - `profile`: `ScanProfile`, seeded and reconciled against a device.
-- `worker`: `ScanWorker`, a polled background job with a deadline.
+- `worker`: `ScanWorker<T>`, a polled background job with a deadline, a
+  waker, and the application's own job types.
 - `image_ops`: whitening, thumbnails and scaling, bake with a JPEG fallback,
   `inspect_rgba`.
+- WIA: `acquire_cancellable` stops a transfer between callbacks. Honoured by
+  an Ambir nScan 690gt; an Epson ES-400 scanned on, and once needed a power
+  cycle afterwards. Every driver error now carries its code.
 
 ## 0.1.0 (2026-12-22)
 

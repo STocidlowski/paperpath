@@ -155,8 +155,8 @@ about being young:
 
 Not here: 32-bit TWAIN (the module only builds for 64-bit targets, a 64-bit
 process cannot load a 32-bit-only data source, and there is no broker to
-bridge that), macOS, eSCL, a `saned`
-network client, and cancelling a scan in progress.
+bridge that), macOS, eSCL, and a `saned`
+network client. Cancelling a scan in progress is WIA only.
 
 Known limits, none of them fixed by packaging this as a crate:
 
