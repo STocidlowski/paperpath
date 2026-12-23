@@ -32,10 +32,12 @@ use image::{
 use thiserror::Error;
 
 mod bake;
+mod import;
 mod scale;
 mod whiten;
 
 pub use bake::*;
+pub use import::*;
 pub use scale::*;
 pub use whiten::*;
 

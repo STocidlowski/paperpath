@@ -10,7 +10,9 @@ categories = ["hardware-support", "multimedia::images", "os::windows-apis"]
 repository = "https://github.com/STocidlowski/paperpath"
 include = [
     "src/**/*.rs",
-    "tests/**/*.rs",
+    # The orientation fixture test and its drawn pages (1.7 MB) stay in the
+    # repository.
+    "tests/twain_*.rs",
     "examples/**/*.rs",
     "tools/gen_twain_abi.py",
     "Cargo.toml",
@@ -48,6 +50,9 @@ inline_always = "allow"
 # Read the PDF417 barcode on a driver's license or identity card and parse the
 # AAMVA record in it. Off by default: it brings in a barcode decoder.
 license = ["dep:rxing", "dep:chrono"]
+# Decode WebP as well as PNG, JPEG and BMP, for images that did not come from
+# a scanner.
+webp = ["image/webp"]
 
 [dependencies]
 thiserror = "2.0.17"

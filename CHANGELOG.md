@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `image_ops`: reading images that did not come from a scanner
+  (`decode_oriented`, `probe`, `flatten_on_white`, `resize_to`, `has_colour`),
+  `encode_rendered_page`, and `ink_to_gray_png` for a mark such as a
+  signature.
+- Feature `webp`: decode WebP as well.
+
 ## 0.2.0 (2026-12-22)
 
 New modules, and breaking changes to 0.1.0: `ScannerBackend` gained
