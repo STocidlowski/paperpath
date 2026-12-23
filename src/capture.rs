@@ -379,7 +379,9 @@ pub struct CaptureTiming {
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Capture {
-    /// The pages, in the order the scanner delivered them.
+    /// The pages, in the order the scanner delivered them; except that a
+    /// two-sided card whose barcode was read has its face first, whichever
+    /// way up it was fed.
     pub pages: Vec<PreparedPage>,
     /// The license read from a card's barcode, when one was asked for and
     /// found. Advisory: for a person to confirm.
@@ -642,6 +644,12 @@ pub fn prepare(pages: Vec<ScannedPage>, options: &CaptureOptions) -> Capture {
         let stage = Stage::start();
         let photo = finish_card(&mut prepared, barcode_side, turn, options);
         stage.add_to(&mut timing.encode);
+        // The face goes first. Which side a duplex scanner delivers first
+        // depends on which way up the card was fed, and the side with the
+        // barcode is the back.
+        if barcode_side == 0 && prepared.len() == 2 {
+            prepared.swap(0, 1);
+        }
         photo
     });
     #[cfg(not(feature = "license"))]
@@ -1070,9 +1078,9 @@ mod card_tests {
         };
         let back_first = card(vec![side(&card_back(), UpsideDown), side(&card_face(), UpsideDown)]);
         assert!(back_first.license.is_some());
-        let photo = back_first.card_photo.expect("the face is there, second");
+        let photo = back_first.card_photo.expect("the face is there");
         assert!(image_ops::decode(&photo.bytes).unwrap().to_luma8().get_pixel(4, 4).0[0] < 50);
-        assert!(face_is_upright(&stored(&back_first.pages[1])));
+        assert!(face_is_upright(&stored(&back_first.pages[0])), "and it is put first");
 
         let back_alone = card(vec![side(&card_back(), Upright)]);
         assert!(back_alone.license.is_some() && back_alone.card_photo.is_none());
@@ -1113,6 +1121,28 @@ mod card_tests {
                 ..CaptureOptions::default()
             },
         )
+    }
+
+    #[test]
+    fn a_card_fed_face_down_is_still_delivered_face_first() {
+        for fed in [Orientation::Upright, Orientation::UpsideDown] {
+            // The back reaches the scanner's first sensor.
+            let capture = card(vec![side(&card_back(), fed), side(&card_face(), fed)]);
+            assert!(capture.license.is_some());
+            let [first, second] = capture.pages.as_slice() else {
+                panic!("two sides in, two sides out");
+            };
+            assert!(face_is_upright(&stored(first)), "{fed:?}: the face is first, and upright");
+            assert_eq!(first.pixel_size, [600, 380]);
+            assert!(
+                crate::license::read_license_oriented(&stored(second)).is_ok(),
+                "{fed:?}: the barcode side is second"
+            );
+            assert!(capture.card_photo.is_some(), "{fed:?}: and the picture is still the face's");
+        }
+        // One side only, and it is the back: there is nothing to put first.
+        let capture = card(vec![side(&card_back(), Orientation::Upright)]);
+        assert_eq!(capture.pages.len(), 1);
     }
 
     #[test]
