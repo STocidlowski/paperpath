@@ -8,8 +8,13 @@
   signature.
 - Feature `webp`: decode WebP as well.
 - `pdf`: `pages_to_pdf` writes scanned pages as one PDF, an image a page,
-  each the size its resolution says. JPEGs and plain PNGs are placed without
-  being recompressed. No text layer.
+  each the size its resolution says. No text layer. A page is stored as a
+  JPEG at quality 80 when that is smaller than storing it losslessly; a page
+  that is already a JPEG, and a one-bit page, are placed as they are.
+  `pages_to_pdf_with` takes `PdfOptions`: `PdfCompression::Lossless` or
+  another JPEG quality, `max_dpi` to store a finer scan with fewer pixels,
+  and `PdfInfo` for a title, author, subject, keywords and creation date
+  (`PdfDate`). The file names `paperpath` and its version as its producer.
 
 ## 0.2.0 (2026-12-22)
 

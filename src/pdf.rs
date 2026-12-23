@@ -2,20 +2,31 @@
 //! was.
 //!
 //! [`pages_to_pdf`] takes pages as a backend or [`crate::capture`] hands them
-//! over and writes a PDF 1.4 file. There is no text layer: the file is what
-//! the scanner saw, for sending or printing, and it is not searchable.
+//! over and writes a PDF 1.4 file; [`pages_to_pdf_with`] takes [`PdfOptions`]
+//! as well. There is no text layer: the file is what the scanner saw, for
+//! sending or printing, and it is not searchable.
 //!
-//! Nothing is recompressed when it does not have to be. A JPEG goes in as it
-//! is. A plain PNG (gray or RGB, not interlaced, no palette and no alpha) has
-//! its compressed data lifted out and placed in the file unchanged, because a
-//! PDF reader undoes the same filtering a PNG reader does. Anything else is
-//! decoded, flattened onto white and written as such a PNG first.
+//! By default a page is stored as a JPEG at quality
+//! [`DEFAULT_JPEG_QUALITY`], because three colour pages at 300 dpi are over
+//! 20 MB stored losslessly and that is more than a fax service takes. The
+//! rules, which [`PdfCompression`] sets out in full: a page that is already a
+//! JPEG goes in as it is, a one-bit page stays as it is, and any other page
+//! becomes a JPEG only when that is the smaller of the two.
+//! [`PdfCompression::Lossless`] recompresses nothing that it does not have to:
+//! a plain PNG (gray or RGB, not interlaced, no palette and no alpha) has its
+//! compressed data lifted out and placed in the file unchanged, because a PDF
+//! reader undoes the same filtering a PNG reader does.
 //!
 //! A page's size comes from its resolution: the one given, else the one in
-//! its own header, else [`DEFAULT_DPI`].
+//! its own header, else [`DEFAULT_DPI`]. [`PdfOptions::max_dpi`] stores fewer
+//! pixels for a page scanned finer than that and leaves its size alone.
+//!
+//! The file says what wrote it and nothing else, unless [`PdfInfo`] is filled
+//! in.
 
 use std::fmt::Write as _;
 
+use image::DynamicImage;
 use thiserror::Error;
 
 use crate::{
@@ -27,6 +38,17 @@ use crate::{
 /// The resolution assumed for a page that says none: a letter sheet scanned at
 /// this comes out letter-sized.
 pub const DEFAULT_DPI: u32 = 300;
+
+/// The JPEG quality [`PdfCompression::default`] stores a page at.
+///
+/// A 300 dpi colour scan of a printed page is about a tenth of its lossless
+/// size at this quality and its print is still clean.
+pub const DEFAULT_JPEG_QUALITY: u8 = 80;
+
+/// The lowest JPEG quality a page is stored at; a lower one asked for is
+/// raised to this. Below it the print on a scanned form stops being readable,
+/// and the file gets little smaller.
+pub const MIN_JPEG_QUALITY: u8 = 20;
 
 /// Why a PDF could not be written.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -44,6 +66,174 @@ pub enum PdfError {
     },
 }
 
+/// How a page's image is stored in the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PdfCompression {
+    /// Store a page as a JPEG where that makes the file smaller.
+    ///
+    /// * A page that is already a JPEG is placed as it is: it is never
+    ///   compressed lossily a second time.
+    /// * A one-bit (black and white) PNG is placed as it is. JPEG smears
+    ///   its edges, and it is already small.
+    /// * Any other page is decoded and encoded as a JPEG: gray stays one
+    ///   channel, colour stays RGB, and a page with transparency is put on
+    ///   white first. What [`PdfCompression::Lossless`] would have stored is
+    ///   worked out too, and the smaller of the two is kept, so a page that is
+    ///   mostly blank, or line art, is not made larger or blurred for nothing.
+    ///   A page the JPEG encoder refuses (a side over 65,535 pixels) is stored
+    ///   losslessly.
+    Jpeg {
+        /// 1 to 100 as JPEG counts it, held between [`MIN_JPEG_QUALITY`] and
+        /// 100.
+        quality: u8,
+    },
+    /// Store every pixel exactly. A JPEG and a plain PNG are placed without
+    /// being recompressed; anything else is decoded, put on white and stored
+    /// as a PNG's data. A colour page at 300 dpi is several megabytes.
+    Lossless,
+}
+
+impl Default for PdfCompression {
+    /// [`PdfCompression::Jpeg`] at [`DEFAULT_JPEG_QUALITY`].
+    fn default() -> Self {
+        Self::Jpeg {
+            quality: DEFAULT_JPEG_QUALITY,
+        }
+    }
+}
+
+/// What [`pages_to_pdf_with`] is told beyond the pages.
+///
+/// More will be added, so it cannot be written out field by field: start from
+/// [`PdfOptions::default`] and set what differs.
+///
+/// ```
+/// use paperpath::pdf::{PdfCompression, PdfOptions};
+///
+/// let mut options = PdfOptions::default();
+/// options.compression = PdfCompression::Jpeg { quality: 60 };
+/// options.max_dpi = Some(300);
+/// options.info.title = Some("Referral".to_owned());
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PdfOptions {
+    /// How each page's image is stored. JPEG at [`DEFAULT_JPEG_QUALITY`] by
+    /// default.
+    pub compression: PdfCompression,
+    /// The most pixels to the inch a page is stored with; [`None`], the
+    /// default, stores every page as scanned.
+    ///
+    /// A page scanned finer than this is resampled down to it, whichever
+    /// [`PdfCompression`] is chosen: a 600 dpi page under `Some(300)` is
+    /// stored with half the pixels each way, a quarter of the data. Its size
+    /// on paper does not change. A page that is already a JPEG and a one-bit
+    /// page are left as they are, as is any page at or under the limit. Zero
+    /// is read as no limit.
+    pub max_dpi: Option<u32>,
+    /// What the file says about itself. Nothing but its producer by default.
+    pub info: PdfInfo,
+}
+
+/// What a PDF says about itself: its document information.
+///
+/// Every field is empty by default, and then the file names only this crate
+/// and its version as its producer. Nothing is ever taken from the pages or
+/// from where they were read: what is written here is what the caller put
+/// here, and it is readable by anyone the file is sent to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PdfInfo {
+    /// The document's title.
+    pub title: Option<String>,
+    /// Who made the document.
+    pub author: Option<String>,
+    /// What the document is about.
+    pub subject: Option<String>,
+    /// Words to find the document by.
+    pub keywords: Option<String>,
+    /// When the document was made. The caller says when: this crate reads no
+    /// clock.
+    pub created: Option<PdfDate>,
+}
+
+/// A date and time for [`PdfInfo::created`], checked when it is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PdfDate {
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    /// Minutes east of UTC.
+    offset_minutes: i16,
+}
+
+impl PdfDate {
+    /// A time in UTC, or [`None`] when it is not a real one: a year past
+    /// 9999, a month that is not 1 to 12, a day the month does not have, or
+    /// an hour, minute or second out of range (there is no second 60).
+    #[must_use]
+    pub const fn utc(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> Option<Self> {
+        let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+        let days = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if leap => 29,
+            2 => 28,
+            _ => return None,
+        };
+        if year > 9999 || day == 0 || day > days || hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+        Some(Self {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            offset_minutes: 0,
+        })
+    }
+
+    /// The same reading of the clock, as local time `minutes` east of UTC
+    /// (negative for west: `-300` is five hours behind). [`None`] when that is
+    /// a day or more.
+    #[must_use]
+    pub const fn at_offset(mut self, minutes: i16) -> Option<Self> {
+        if minutes.unsigned_abs() >= 24 * 60 {
+            return None;
+        }
+        self.offset_minutes = minutes;
+        Some(self)
+    }
+
+    /// As a PDF date: `D:20261223093000Z`, or `D:20261223093000-05'00'`.
+    fn formatted(self) -> String {
+        let Self {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            offset_minutes,
+        } = self;
+        let mut text = format!("D:{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}");
+        if offset_minutes == 0 {
+            text.push('Z');
+        } else {
+            let (sign, away) = (if offset_minutes < 0 { '-' } else { '+' }, offset_minutes.unsigned_abs());
+            // Writing to a String cannot fail.
+            let _ = write!(text, "{sign}{:02}'{:02}'", away / 60, away % 60);
+        }
+        text
+    }
+}
+
 /// One image, ready to be a PDF image object.
 struct Embedded {
     width: u32,
@@ -56,50 +246,118 @@ struct Embedded {
     data: Vec<u8>,
 }
 
-/// Write `pages` as one PDF, in order.
+/// A page's image and the size of the sheet it is stretched over.
+struct Placed {
+    image: Embedded,
+    /// The page as it arrived, in pixels: with `dpi`, the sheet's size. The
+    /// image may hold fewer ([`PdfOptions::max_dpi`]).
+    source: (u32, u32),
+    dpi: u32,
+}
+
+/// Write `pages` as one PDF, in order, with [`PdfOptions::default`]: JPEG at
+/// [`DEFAULT_JPEG_QUALITY`] where that is smaller.
 ///
 /// # Errors
 /// [`PdfError::NoPages`] for an empty slice, and [`PdfError::Page`] for a page
 /// that is not an image this crate reads.
 pub fn pages_to_pdf(pages: &[ScannedPage]) -> Result<Vec<u8>, PdfError> {
+    pages_to_pdf_with(pages, &PdfOptions::default())
+}
+
+/// Write `pages` as one PDF, in order, stored and described as `options` say.
+///
+/// # Errors
+/// [`PdfError::NoPages`] for an empty slice, and [`PdfError::Page`] for a page
+/// that is not an image this crate reads.
+pub fn pages_to_pdf_with(pages: &[ScannedPage], options: &PdfOptions) -> Result<Vec<u8>, PdfError> {
     if pages.is_empty() {
         return Err(PdfError::NoPages);
     }
-    let mut images = Vec::with_capacity(pages.len());
+    let mut placed = Vec::with_capacity(pages.len());
     for (index, page) in pages.iter().enumerate() {
         let dpi = page
             .delivered_dpi
             .or_else(|| header_dpi(&page.bytes))
             .filter(|dpi| *dpi > 0)
             .unwrap_or(DEFAULT_DPI);
-        let embedded = embed(&page.bytes).map_err(|detail| PdfError::Page {
+        let (image, source) = embed(&page.bytes, dpi, options).map_err(|detail| PdfError::Page {
             number: index + 1,
             detail,
         })?;
-        images.push((embedded, dpi));
+        placed.push(Placed { image, source, dpi });
     }
-    Ok(write(&images))
+    Ok(write(&placed, &options.info))
 }
 
-/// Turn one page's bytes into an image object's data.
-fn embed(bytes: &[u8]) -> Result<Embedded, String> {
+/// Turn one page's bytes into an image object's data, and say how many pixels
+/// the page arrived with.
+fn embed(bytes: &[u8], dpi: u32, options: &PdfOptions) -> Result<(Embedded, (u32, u32)), String> {
     if let Some(jpeg) = jpeg_as_it_is(bytes) {
-        return Ok(jpeg);
+        let source = (jpeg.width, jpeg.height);
+        return Ok((jpeg, source));
     }
-    if let Some(png) = png_as_it_is(bytes) {
-        return Ok(png);
-    }
-    // Anything else: decode, put on white, and write the plain PNG that the
-    // branch above lifts.
-    let decoded = image_ops::decode(bytes).map_err(|error| error.to_string())?;
-    let flat = image_ops::flatten_on_white(&decoded);
-    let plain = if image_ops::has_colour(&flat) {
-        image::DynamicImage::ImageRgb8(flat.to_rgb8())
-    } else {
-        image::DynamicImage::ImageLuma8(flat.to_luma8())
+    let limit = options.max_dpi.filter(|limit| *limit > 0 && dpi > *limit);
+    let quality = match options.compression {
+        PdfCompression::Jpeg { quality } => Some(quality.clamp(MIN_JPEG_QUALITY, 100)),
+        PdfCompression::Lossless => None,
     };
-    let png = image_ops::encode_png(&plain).map_err(|error| error.to_string())?;
-    png_as_it_is(&png).ok_or_else(|| "the page could not be re-encoded".to_owned())
+    // A one-bit page is placed as it is whatever was asked for, and so is a
+    // plain PNG when nothing was asked of it.
+    let plain = match png_as_it_is(bytes) {
+        Some(png) if png.bits == 1 || (quality.is_none() && limit.is_none()) => {
+            let source = (png.width, png.height);
+            return Ok((png, source));
+        }
+        other => other,
+    };
+    // A JPEG that could not be placed (four inks) has been through one lossy
+    // encode already. It is not given a second, by JPEG or by resampling.
+    let lossy_already = bytes.starts_with(&[0xFF, 0xD8]);
+    let (quality, limit) = if lossy_already { (None, None) } else { (quality, limit) };
+
+    let decoded = image_ops::decode(bytes).map_err(|error| error.to_string())?;
+    let source = (decoded.width(), decoded.height());
+    let flat = image_ops::flatten_on_white(&decoded);
+    drop(decoded);
+    // A plain PNG keeps the channels it came with. Anything else is looked
+    // at: a palette or an alpha channel says nothing of whether there is
+    // colour on the page.
+    let colour = if plain.is_some() { flat.color().has_color() } else { image_ops::has_colour(&flat) };
+    let mut pixels = if colour {
+        DynamicImage::ImageRgb8(flat.into_rgb8())
+    } else {
+        DynamicImage::ImageLuma8(flat.into_luma8())
+    };
+    if let Some(limit) = limit {
+        let scaled = |pixels: u32| {
+            let scaled = (u64::from(pixels) * u64::from(limit)).div_ceil(u64::from(dpi));
+            u32::try_from(scaled).unwrap_or(pixels).max(1)
+        };
+        pixels = image_ops::resize_to(&pixels, scaled(source.0), scaled(source.1));
+    }
+    // What lossless storage costs: the page's own data when it can be placed
+    // as it is, and a PNG of the pixels otherwise.
+    let lossless = match plain {
+        Some(png) if limit.is_none() => png,
+        _ => {
+            let png = image_ops::encode_png(&pixels).map_err(|error| error.to_string())?;
+            png_as_it_is(&png).ok_or_else(|| "the page could not be re-encoded".to_owned())?
+        }
+    };
+    let Some(quality) = quality else {
+        return Ok((lossless, source));
+    };
+    // The JPEG is there to save space: when it saves none, or the encoder
+    // refuses the page, the page is stored losslessly and is not failed.
+    let jpeg = match image_ops::encode_jpeg(&pixels, quality) {
+        Ok(jpeg) => jpeg_as_it_is(&jpeg).filter(|jpeg| jpeg.data.len() < lossless.data.len()),
+        Err(error) => {
+            log::warn!("paperpath: a PDF page is stored losslessly because the JPEG encode failed: {error}");
+            None
+        }
+    };
+    Ok((jpeg.unwrap_or(lossless), source))
 }
 
 /// A baseline or progressive JPEG in gray or RGB, placed whole.
@@ -217,16 +475,68 @@ fn points(pixels: u32, dpi: u32) -> String {
     format!("{value:.2}")
 }
 
-/// Lay the images out as a PDF: a catalog, the page tree, and for each page
-/// its page object, its one-line content and its image.
-fn write(images: &[(Embedded, u32)]) -> Vec<u8> {
+/// `text` as a PDF string object.
+///
+/// Printable ASCII is written between parentheses, with a backslash before a
+/// backslash and before either parenthesis. Anything else (an accent, a line
+/// break) is written as hexadecimal UTF-16, big end first, after the byte
+/// order mark that tells a reader it is not the one-byte encoding.
+fn pdf_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    if text.chars().all(|c| c == ' ' || c.is_ascii_graphic()) {
+        out.push('(');
+        for c in text.chars() {
+            if matches!(c, '\\' | '(' | ')') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out.push(')');
+    } else {
+        out.push_str("<FEFF");
+        for unit in text.encode_utf16() {
+            // Writing to a String cannot fail.
+            let _ = write!(out, "{unit:04X}");
+        }
+        out.push('>');
+    }
+    out
+}
+
+/// The document information dictionary: what [`PdfInfo`] holds, and this
+/// crate as the producer.
+fn info_dictionary(info: &PdfInfo) -> String {
+    let mut out = String::from("<<");
+    let entries = [
+        ("Title", &info.title),
+        ("Author", &info.author),
+        ("Subject", &info.subject),
+        ("Keywords", &info.keywords),
+    ];
+    for (key, value) in entries {
+        if let Some(value) = value {
+            let _ = write!(out, " /{key} {}", pdf_string(value));
+        }
+    }
+    if let Some(created) = info.created {
+        let _ = write!(out, " /CreationDate ({})", created.formatted());
+    }
+    let _ = write!(out, " /Producer (paperpath {}) >>", env!("CARGO_PKG_VERSION"));
+    out
+}
+
+/// Lay the images out as a PDF: a catalog, the page tree, for each page its
+/// page object, its one-line content and its image, and last the document
+/// information.
+fn write(images: &[Placed], info: &PdfInfo) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     // The second line's high bytes tell transfer tools the file is binary.
     out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
     // Objects 1 and 2 are the catalog and the page tree; page n (from 0) has
     // its page object at 3 + 3n, its content at 4 + 3n and its image at 5 + 3n.
+    // The document information comes after the last page.
     let count = images.len();
-    let mut offsets: Vec<usize> = Vec::with_capacity(2 + count * 3);
+    let mut offsets: Vec<usize> = Vec::with_capacity(3 + count * 3);
     let mut object = |out: &mut Vec<u8>, head: &str, stream: Option<&[u8]>| {
         offsets.push(out.len());
         let number = offsets.len();
@@ -249,9 +559,9 @@ fn write(images: &[(Embedded, u32)]) -> Vec<u8> {
         &format!("<< /Type /Pages /Count {count} /Kids [ {}] >>", kids),
         None,
     );
-    for (page, (image, dpi)) in images.iter().enumerate() {
+    for (page, Placed { image, source, dpi }) in images.iter().enumerate() {
         let (content_id, image_id) = (4 + page * 3, 5 + page * 3);
-        let (width, height) = (points(image.width, *dpi), points(image.height, *dpi));
+        let (width, height) = (points(source.0, *dpi), points(source.1, *dpi));
         object(
             &mut out,
             &format!(
@@ -281,6 +591,9 @@ fn write(images: &[(Embedded, u32)]) -> Vec<u8> {
         );
     }
 
+    object(&mut out, &info_dictionary(info), None);
+    let info_id = 3 + count * 3;
+
     let table_at = out.len();
     let mut table = String::new();
     let _ = write!(table, "xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1);
@@ -289,7 +602,7 @@ fn write(images: &[(Embedded, u32)]) -> Vec<u8> {
     }
     let _ = write!(
         table,
-        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{table_at}\n%%EOF\n",
+        "trailer\n<< /Size {} /Root 1 0 R /Info {info_id} 0 R >>\nstartxref\n{table_at}\n%%EOF\n",
         offsets.len() + 1
     );
     out.extend_from_slice(table.as_bytes());
@@ -311,8 +624,12 @@ mod tests {
     use super::*;
 
     fn page(image: &DynamicImage, dpi: Option<u32>) -> ScannedPage {
+        png_page(image_ops::encode_png(image).unwrap(), dpi)
+    }
+
+    fn png_page(bytes: Vec<u8>, dpi: Option<u32>) -> ScannedPage {
         ScannedPage {
-            bytes: image_ops::encode_png(image).unwrap(),
+            bytes,
             content_type: "image/png",
             delivered_dpi: dpi,
         }
@@ -322,12 +639,38 @@ mod tests {
         DynamicImage::ImageLuma8(GrayImage::from_fn(width, height, |x, y| Luma([((x + y) % 251) as u8])))
     }
 
+    /// A page the way a scanner sees paper: a slow gradient under grain, which
+    /// a PNG stores badly and a JPEG well.
+    fn scanned(width: u32, height: u32, colour: bool) -> DynamicImage {
+        let mut seed = 0x2545_F491_u32;
+        let rgb = RgbImage::from_fn(width, height, |x, y| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let level = u8::try_from(60 + (x + y) % 150 + seed % 17).unwrap();
+            Rgb([level, level - 30, level - 60])
+        });
+        if colour {
+            DynamicImage::ImageRgb8(rgb)
+        } else {
+            DynamicImage::ImageLuma8(DynamicImage::ImageRgb8(rgb).to_luma8())
+        }
+    }
+
+    fn lossless() -> PdfOptions {
+        PdfOptions {
+            compression: PdfCompression::Lossless,
+            ..PdfOptions::default()
+        }
+    }
+
     fn text(pdf: &[u8]) -> String {
         String::from_utf8_lossy(pdf).into_owned()
     }
 
     /// Every offset in the cross-reference table points at the object it
-    /// names, and the trailer points at the table: what a reader relies on.
+    /// names, the trailer points at the table and names the last object as
+    /// the document information: what a reader relies on.
     fn assert_well_formed(pdf: &[u8]) -> usize {
         let body = text(pdf);
         assert!(body.starts_with("%PDF-1.4\n") && body.ends_with("%%EOF\n"));
@@ -346,21 +689,25 @@ mod tests {
             .and_then(|count| count.parse().ok())
             .expect("a subsection header");
         assert_eq!(lines.next(), Some("0000000000 65535 f "));
+        let mut last = 0;
         for number in 1..size {
             let line = lines.next().expect("an entry per object");
             assert_eq!(line.len(), 19, "nineteen characters and the line end make twenty");
-            let offset: usize = line[..10].parse().expect("an offset");
+            last = line[..10].parse().expect("an offset");
             let expected = format!("{number} 0 obj\n");
-            assert!(pdf[offset..].starts_with(expected.as_bytes()), "object {number} is at its offset");
+            assert!(pdf[last..].starts_with(expected.as_bytes()), "object {number} is at its offset");
         }
+        assert!(table.contains(&format!("<< /Size {size} /Root 1 0 R /Info {} 0 R >>", size - 1)));
+        assert!(text(&pdf[last..]).contains("/Producer (paperpath "), "the last object is the information");
         size - 1
     }
 
     #[test]
     fn pages_become_one_well_formed_file_sized_by_their_resolution() {
         // Letter at 100 dpi, and half of it at 200: both 8.5 in wide.
-        let pdf = pages_to_pdf(&[page(&gray(850, 1100), Some(100)), page(&gray(1700, 1100), Some(200))]).unwrap();
-        assert_eq!(assert_well_formed(&pdf), 2 + 2 * 3);
+        let pages = [page(&gray(850, 1100), Some(100)), page(&gray(1700, 1100), Some(200))];
+        let pdf = pages_to_pdf_with(&pages, &lossless()).unwrap();
+        assert_eq!(assert_well_formed(&pdf), 2 + 2 * 3 + 1);
         let body = text(&pdf);
         assert!(body.contains("/Count 2 /Kids [ 3 0 R 6 0 R ]"));
         assert!(body.contains("/MediaBox [0 0 612.00 792.00]"), "letter");
@@ -375,16 +722,17 @@ mod tests {
         let embedded = png_as_it_is(&source.bytes).expect("a plain PNG");
         // What was lifted is still the picture: put back in a PNG, it decodes
         // to the same pixels.
-        assert_eq!(rebuilt(&embedded.data, 300, 200), gray(300, 200).to_luma8());
-        let pdf = pages_to_pdf(&[source]).unwrap();
+        let rebuilt = image_ops::decode(&png(8, 300, 200, &embedded.data)).expect("the lifted data is a PNG's");
+        assert_eq!(rebuilt.to_luma8(), gray(300, 200).to_luma8());
+        let pdf = pages_to_pdf_with(&[source], &lossless()).unwrap();
         assert!(
             pdf.windows(embedded.data.len()).any(|window| window == embedded.data),
             "the same bytes are in the file"
         );
     }
 
-    /// A gray 8-bit PNG built round `zlib`, decoded.
-    fn rebuilt(zlib: &[u8], width: u32, height: u32) -> GrayImage {
+    /// A gray PNG of `bits` a sample round `zlib`.
+    fn png(bits: u8, width: u32, height: u32, zlib: &[u8]) -> Vec<u8> {
         let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
         let mut chunk = |kind: &[u8; 4], body: &[u8]| {
             png.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
@@ -395,11 +743,11 @@ mod tests {
         let mut header = Vec::new();
         header.extend_from_slice(&width.to_be_bytes());
         header.extend_from_slice(&height.to_be_bytes());
-        header.extend_from_slice(&[8, 0, 0, 0, 0]);
+        header.extend_from_slice(&[bits, 0, 0, 0, 0]);
         chunk(b"IHDR", &header);
         chunk(b"IDAT", zlib);
         chunk(b"IEND", &[]);
-        image_ops::decode(&png).expect("the lifted data is a PNG's").to_luma8()
+        png
     }
 
     fn crc(kind: &[u8; 4], body: &[u8]) -> u32 {
@@ -413,22 +761,159 @@ mod tests {
         !crc
     }
 
+    /// A blank white one-bit PNG whose rows are stored without compression,
+    /// as a scanner in a hurry writes them: larger than its JPEG would be.
+    fn bilevel(width: u32, height: u32) -> Vec<u8> {
+        let row = 1 + (width as usize).div_ceil(8);
+        let mut raw = vec![0xFF_u8; row * height as usize];
+        raw.iter_mut().step_by(row).for_each(|filter| *filter = 0);
+        let (mut a, mut b) = (1_u32, 0_u32);
+        let mut zlib = vec![0x78, 0x01];
+        let mut blocks = raw.chunks(0xFFFF).peekable();
+        while let Some(block) = blocks.next() {
+            let length = u16::try_from(block.len()).unwrap();
+            zlib.push(u8::from(blocks.peek().is_none()));
+            zlib.extend_from_slice(&length.to_le_bytes());
+            zlib.extend_from_slice(&(!length).to_le_bytes());
+            zlib.extend_from_slice(block);
+            for byte in block {
+                a = (a + u32::from(*byte)) % 65_521;
+                b = (b + a) % 65_521;
+            }
+        }
+        zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        png(1, width, height, &zlib)
+    }
+
     #[test]
-    fn a_jpeg_goes_in_as_it_is_and_colour_is_kept() {
+    fn a_scanned_page_is_stored_as_a_jpeg_by_default_and_the_file_is_smaller() {
+        for (colour, space) in [(true, "/DeviceRGB"), (false, "/DeviceGray")] {
+            let source = [page(&scanned(600, 800, colour), Some(100))];
+            let exact = pages_to_pdf_with(&source, &lossless()).unwrap();
+            let pdf = pages_to_pdf(&source).unwrap();
+            assert_well_formed(&pdf);
+            let body = text(&pdf);
+            assert!(
+                body.contains(&format!("/Width 600 /Height 800 /ColorSpace {space} /BitsPerComponent 8 /Filter /DCTDecode")),
+                "colour {colour}: the channels are the page's"
+            );
+            assert!(text(&exact).contains("/Filter /FlateDecode"));
+            assert!(pdf.len() * 2 < exact.len(), "{} against {} lossless", pdf.len(), exact.len());
+            assert!(body.contains("/MediaBox [0 0 432.00 576.00]"));
+
+            // A lower quality is a smaller file, down to the floor.
+            let at = |quality| {
+                let options = PdfOptions {
+                    compression: PdfCompression::Jpeg { quality },
+                    ..PdfOptions::default()
+                };
+                pages_to_pdf_with(&source, &options).unwrap().len()
+            };
+            assert!(at(40) < pdf.len());
+            assert_eq!(at(0), at(MIN_JPEG_QUALITY));
+        }
+    }
+
+    #[test]
+    fn line_art_and_one_bit_pages_stay_lossless_under_jpeg() {
+        // A white page with a ruled line: its PNG is far smaller than a JPEG.
+        let mut ruled = GrayImage::from_pixel(600, 800, Luma([255]));
+        (50..550).for_each(|x| ruled.put_pixel(x, 400, Luma([0])));
+        let ruled = page(&DynamicImage::ImageLuma8(ruled), None);
+        assert_eq!(pages_to_pdf(std::slice::from_ref(&ruled)).unwrap(), pages_to_pdf_with(&[ruled], &lossless()).unwrap());
+
+        // One bit a pixel is kept even where a JPEG would be smaller.
+        let blank = bilevel(800, 800);
+        let stored = png_as_it_is(&blank).expect("a plain PNG").data;
+        let as_jpeg = image_ops::encode_jpeg(&image_ops::decode(&blank).unwrap(), DEFAULT_JPEG_QUALITY).unwrap();
+        assert!(as_jpeg.len() < stored.len(), "{} against {}", as_jpeg.len(), stored.len());
+        let options = PdfOptions {
+            max_dpi: Some(100),
+            ..PdfOptions::default()
+        };
+        let pdf = pages_to_pdf_with(&[png_page(blank, Some(600))], &options).unwrap();
+        assert!(text(&pdf).contains("/Width 800 /Height 800 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode"));
+        assert!(pdf.windows(stored.len()).any(|window| window == stored), "byte for byte");
+    }
+
+    #[test]
+    fn a_jpeg_goes_in_as_it_is_whatever_is_asked() {
         let colour = DynamicImage::ImageRgb8(RgbImage::from_fn(240, 160, |x, y| Rgb([(x % 256) as u8, (y % 256) as u8, 90])));
-        let jpeg = image_ops::encode_jpeg(&colour, 80).unwrap();
-        let pdf = pages_to_pdf(&[ScannedPage {
-            bytes: jpeg.clone(),
-            content_type: "image/jpeg",
-            delivered_dpi: Some(200),
-        }])
-        .unwrap();
+        let jpeg = image_ops::encode_jpeg(&colour, 95).unwrap();
+        let shrunk = PdfOptions {
+            compression: PdfCompression::Jpeg { quality: 30 },
+            max_dpi: Some(50),
+            ..PdfOptions::default()
+        };
+        for options in [PdfOptions::default(), lossless(), shrunk] {
+            let pdf = pages_to_pdf_with(
+                &[ScannedPage {
+                    bytes: jpeg.clone(),
+                    content_type: "image/jpeg",
+                    delivered_dpi: Some(200),
+                }],
+                &options,
+            )
+            .unwrap();
+            assert_well_formed(&pdf);
+            let body = text(&pdf);
+            assert!(body.contains("/Width 240 /Height 160 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode"));
+            assert!(body.contains(&format!("/Length {} >>", jpeg.len())));
+            assert!(pdf.windows(jpeg.len()).any(|window| window == jpeg), "byte for byte");
+            assert!(body.contains("/MediaBox [0 0 86.40 57.60]"));
+        }
+    }
+
+    #[test]
+    fn a_page_finer_than_the_limit_is_stored_smaller_on_the_same_sheet() {
+        let source = [page(&scanned(1200, 600, false), Some(600))];
+        for compression in [PdfCompression::default(), PdfCompression::Lossless] {
+            let mut options = PdfOptions {
+                compression,
+                max_dpi: Some(300),
+                ..PdfOptions::default()
+            };
+            let body = text(&pages_to_pdf_with(&source, &options).unwrap());
+            assert!(body.contains("/Width 600 /Height 300 /ColorSpace /DeviceGray"), "{compression:?}");
+            assert!(body.contains("/MediaBox [0 0 144.00 72.00]"), "{compression:?}: still two inches by one");
+            // At or under the limit nothing is resampled.
+            options.max_dpi = Some(600);
+            assert!(text(&pages_to_pdf_with(&source, &options).unwrap()).contains("/Width 1200 /Height 600"));
+        }
+    }
+
+    #[test]
+    fn the_file_says_only_what_it_is_told_and_says_it_in_valid_strings() {
+        let bare = text(&pages_to_pdf(&[page(&gray(10, 10), None)]).unwrap());
+        let version = env!("CARGO_PKG_VERSION");
+        assert!(bare.contains(&format!("<< /Producer (paperpath {version}) >>")), "nothing else by default");
+
+        let mut options = PdfOptions::default();
+        options.info.title = Some(r"Form (rev. 2) \ draft".to_owned());
+        options.info.author = Some("Zoë 🖷".to_owned());
+        options.info.keywords = Some("line\nbreak".to_owned());
+        options.info.created = PdfDate::utc(2028, 2, 29, 9, 5, 0).and_then(|date| date.at_offset(-330));
+        let pdf = pages_to_pdf_with(&[page(&gray(10, 10), None)], &options).unwrap();
         assert_well_formed(&pdf);
         let body = text(&pdf);
-        assert!(body.contains("/Width 240 /Height 160 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode"));
-        assert!(body.contains(&format!("/Length {} >>", jpeg.len())));
-        assert!(pdf.windows(jpeg.len()).any(|window| window == jpeg), "byte for byte");
-        assert!(body.contains("/MediaBox [0 0 86.40 57.60]"));
+        assert!(body.contains(r"/Title (Form \(rev. 2\) \\ draft)"), "parentheses and the backslash are escaped");
+        // UTF-16, big end first, after the mark; the printer is two units.
+        assert!(body.contains("/Author <FEFF005A006F00EB0020D83DDDB7>"));
+        assert!(body.contains("/Keywords <FEFF006C0069006E0065000A0062007200650061006B>"));
+        assert!(body.contains("/CreationDate (D:20280229090500-05'30')"));
+        assert!(!body.contains("/Subject"));
+
+        assert_eq!(PdfDate::utc(2026, 12, 23, 23, 59, 59).unwrap().formatted(), "D:20261223235959Z");
+        for unreal in [
+            PdfDate::utc(2027, 2, 29, 0, 0, 0),
+            PdfDate::utc(2026, 13, 1, 0, 0, 0),
+            PdfDate::utc(2026, 4, 31, 0, 0, 0),
+            PdfDate::utc(2026, 1, 1, 24, 0, 0),
+            PdfDate::utc(10_000, 1, 1, 0, 0, 0),
+            PdfDate::utc(2026, 1, 1, 0, 0, 0).and_then(|date| date.at_offset(1440)),
+        ] {
+            assert_eq!(unreal, None);
+        }
     }
 
     #[test]
@@ -442,8 +927,10 @@ mod tests {
         }
         let source = page(&DynamicImage::ImageRgba8(clear), None);
         assert!(png_as_it_is(&source.bytes).is_none(), "alpha is not placed as it is");
-        let embedded = embed(&source.bytes).unwrap();
-        assert_eq!((embedded.colour_space, embedded.width), ("/DeviceRGB", 120));
+        for options in [lossless(), PdfOptions::default()] {
+            let (embedded, _) = embed(&source.bytes, DEFAULT_DPI, &options).unwrap();
+            assert_eq!((embedded.colour_space, embedded.width), ("/DeviceRGB", 120));
+        }
 
         // And a page with no colour in it is written gray, at the default
         // resolution when nothing says another.
@@ -457,11 +944,7 @@ mod tests {
     #[test]
     fn no_pages_and_a_page_that_is_not_an_image_are_errors() {
         assert_eq!(pages_to_pdf(&[]), Err(PdfError::NoPages));
-        let junk = ScannedPage {
-            bytes: b"not an image".to_vec(),
-            content_type: "image/png",
-            delivered_dpi: None,
-        };
+        let junk = png_page(b"not an image".to_vec(), None);
         let error = pages_to_pdf(&[page(&gray(10, 10), None), junk]).unwrap_err();
         assert!(matches!(error, PdfError::Page { number: 2, .. }), "{error:?}");
     }

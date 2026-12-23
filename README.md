@@ -116,7 +116,26 @@ smaller of PNG and JPEG for a large one, and `inspect_rgba` renders the same
 result small for showing first.
 
 `paperpath::pdf::pages_to_pdf` writes pages as one PDF, an image a page at the
-size its resolution says, for sending or printing. It has no text layer.
+size its resolution says, for sending or printing. It has no text layer. A
+page is stored as a JPEG at quality 80 where that is smaller (three colour
+pages at 300 dpi are over 20 MB lossless and about 3 MB this way); a page that
+is already a JPEG, and a one-bit page, go in as they are. `pages_to_pdf_with`
+takes `PdfOptions` for the rest:
+
+```rust,no_run
+use paperpath::pdf::{PdfCompression, PdfDate, PdfOptions, pages_to_pdf_with};
+# let pages: Vec<paperpath::ScannedPage> = todo!();
+let mut options = PdfOptions::default();
+options.compression = PdfCompression::Lossless; // or Jpeg { quality: 60 }
+options.max_dpi = Some(300); // a 600 dpi page is stored with half the pixels each way
+options.info.title = Some("Referral".to_owned());
+options.info.created = PdfDate::utc(2026, 12, 23, 14, 30, 0);
+let pdf = pages_to_pdf_with(&pages, &options)?;
+# Ok::<(), paperpath::pdf::PdfError>(())
+```
+
+The file names `paperpath` as its producer and says nothing else about itself
+unless `PdfOptions::info` is filled in.
 
 ## Reading a license
 
