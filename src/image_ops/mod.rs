@@ -377,8 +377,8 @@ fn projection_score(gray: &GrayImage, angle_degrees: f32) -> f64 {
 
 /// Estimate the small counter-clockwise turn that straightens a document.
 ///
-/// This is the client implementation of CoreServer's measured Postl/Leptonica
-/// projection-profile pipeline: a roughly 1,000-pixel working copy, a ±8°
+/// A projection-profile estimate from the page's lines of text (after Postl,
+/// as in Leptonica): a roughly 1,000-pixel working copy, a ±8°
 /// coarse sweep (±5° in the server's design; widened for corpus study D3), a
 /// 0.05° refinement, and confidence as best/median. The edge of the sweep is
 /// deliberately marked unconfident because its true peak is outside the
@@ -1544,6 +1544,119 @@ pub fn sheet_bounds_on_backing(
         .map(|&y| columns.iter().filter(|&&x| differs(x, y)).count())
         .sum();
     (differing * 100 >= rows.len() * columns.len() * SHEET_SOLID_PERCENT).then_some((left, top, box_width, box_height))
+}
+
+/// The least skew [`estimate_edge_skew`] reports, in degrees: below this a
+/// straight edge and the measurement's own noise cannot be told apart.
+pub const EDGE_SKEW_MIN_DEGREES: f32 = 0.3;
+
+/// The most skew [`estimate_edge_skew`] reports, in degrees. A card or sheet
+/// further round than this is not "askew", and its corners confuse the fit.
+pub const EDGE_SKEW_MAX_DEGREES: f32 = 20.0;
+
+/// How far the top edge and the left edge may disagree, in degrees, and still
+/// be two edges of one rectangle.
+const EDGE_SKEW_AGREEMENT_DEGREES: f64 = 1.5;
+
+/// The middle slope of a run of edge samples, as rise per step along the run;
+/// [`None`] when there are too few to say.
+///
+/// `edge` holds, for each sampled column (or row), where the document starts.
+/// The slope is the median over pairs a fixed distance apart, so the short,
+/// steep stretch where an edge meets a corner is outvoted by the long edge.
+fn median_edge_slope(edge: &[(f64, f64)]) -> Option<f64> {
+    const MIN_SAMPLES: usize = 16;
+    // The outer sixth at each end is where corners (rounded, or the
+    // neighbouring edge) are.
+    let trim = edge.len() / 6;
+    let middle = edge.get(trim..edge.len().checked_sub(trim)?)?;
+    if middle.len() < MIN_SAMPLES {
+        return None;
+    }
+    let span = (middle.len() / 3).max(4);
+    let mut slopes: Vec<f64> = middle
+        .iter()
+        .zip(middle.iter().skip(span))
+        .filter_map(|(near, far)| {
+            let run = far.0 - near.0;
+            (run > 0.0).then(|| (far.1 - near.1) / run)
+        })
+        .collect();
+    if slopes.is_empty() {
+        return None;
+    }
+    slopes.sort_by(f64::total_cmp);
+    slopes.get(slopes.len() / 2).copied()
+}
+
+/// How far a document is turned, measured from its own edges against the
+/// scanner's backing: degrees **clockwise**, or [`None`] when there is no
+/// skew worth correcting or no rectangle to measure.
+///
+/// For what text-line skew ([`estimate_skew`]) cannot measure: a card, a
+/// photograph, a blank sheet. `backing` is the backing's colour
+/// ([`measure_backing`]); the image is a frame, or a frame already cropped to
+/// the box around the document, with backing still showing in its corners.
+///
+/// The top edge and the left edge are each traced where the image first
+/// differs from the backing, and a line is fitted to the middle of each. They
+/// must agree ([`None`] otherwise: the thing is not a rectangle, or its edge
+/// cannot be told from the backing), and the answer is their mean. Angles
+/// under [`EDGE_SKEW_MIN_DEGREES`] and over [`EDGE_SKEW_MAX_DEGREES`] are not
+/// reported.
+///
+/// To straighten, turn the other way: `rotate_degrees_colored(image, -angle,
+/// backing)`.
+#[must_use]
+pub fn estimate_edge_skew(image: &DynamicImage, backing: [u8; 3]) -> Option<f32> {
+    /// Consecutive samples that must differ from the backing before an edge
+    /// is believed: a speck is one sample, an edge goes on.
+    const RUN: u32 = 3;
+    let rgb = image.to_rgb8();
+    let (width, height) = (rgb.width(), rgb.height());
+    if width < 64 || height < 64 {
+        return None;
+    }
+    let differs = |x: u32, y: u32| !is_backing(rgb.get_pixel(x, y).0, backing);
+    // Where the document starts, looking along one line of samples.
+    let first_run = |along: u32, limit: u32, at: &dyn Fn(u32) -> bool| -> Option<u32> {
+        let mut run = 0_u32;
+        for position in 0..limit {
+            if at(position) {
+                run += 1;
+                if run == RUN {
+                    return Some(position + 1 - RUN);
+                }
+            } else {
+                run = 0;
+            }
+        }
+        let _ = along;
+        None
+    };
+
+    let step = STEP as usize;
+    let top: Vec<(f64, f64)> = (0..width)
+        .step_by(step)
+        .filter_map(|x| first_run(x, height, &|y| differs(x, y)).map(|y| (f64::from(x), f64::from(y))))
+        .collect();
+    let left: Vec<(f64, f64)> = (0..height)
+        .step_by(step)
+        .filter_map(|y| first_run(y, width, &|x| differs(x, y)).map(|x| (f64::from(y), f64::from(x))))
+        .collect();
+
+    // Turned clockwise, the top edge falls to the right and the left edge
+    // runs back to the left on its way down.
+    let from_top = median_edge_slope(&top)?.atan().to_degrees();
+    let from_left = (-median_edge_slope(&left)?).atan().to_degrees();
+    if (from_top - from_left).abs() > EDGE_SKEW_AGREEMENT_DEGREES {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let angle = ((from_top + from_left) / 2.0) as f32;
+    (EDGE_SKEW_MIN_DEGREES..=EDGE_SKEW_MAX_DEGREES)
+        .contains(&angle.abs())
+        .then_some(angle)
 }
 
 /// Turn an image clockwise by any angle, in degrees.
@@ -3046,5 +3159,97 @@ mod gray_backing_tests {
             let pixel = tidied.get_pixel(x, y).0;
             assert!(!is_backing(pixel, GRAY) && pixel != [255; 3], "{pixel:?} at {x},{y}");
         }
+    }
+}
+
+#[cfg(test)]
+mod edge_skew_tests {
+    use super::*;
+
+    const GRAY: [u8; 3] = [178, 186, 185];
+
+    /// A card on gray backing, turned `degrees` clockwise, in its own frame.
+    fn card(degrees: f32) -> DynamicImage {
+        let scene = RgbImage::from_fn(900, 700, |x, y| {
+            image::Rgb(if (150..750).contains(&x) && (160..540).contains(&y) {
+                // Paper with a printed block, so the card is not one flat colour.
+                if (200..400).contains(&x) && (220..300).contains(&y) { [40, 50, 60] } else { [236, 236, 215] }
+            } else {
+                GRAY
+            })
+        });
+        rotate_degrees_colored(&DynamicImage::ImageRgb8(scene), degrees, GRAY)
+    }
+
+    #[test]
+    fn a_skewed_card_is_measured_from_its_edges_either_way_round() {
+        for turned in [-12.0_f32, -4.0, -1.0, 1.0, 2.5, 7.0, 15.0] {
+            let measured = estimate_edge_skew(&card(turned), GRAY).unwrap_or(f32::NAN);
+            assert!((measured - turned).abs() < 0.35, "turned {turned}, measured {measured}");
+        }
+    }
+
+    #[test]
+    fn a_straight_card_and_an_empty_frame_have_no_skew_to_report() {
+        assert_eq!(estimate_edge_skew(&card(0.0), GRAY), None);
+        assert_eq!(estimate_edge_skew(&card(0.1), GRAY), None, "under the floor");
+        let empty = DynamicImage::ImageRgb8(RgbImage::from_pixel(600, 400, image::Rgb(GRAY)));
+        assert_eq!(estimate_edge_skew(&empty, GRAY), None);
+    }
+
+    #[test]
+    fn it_still_measures_after_a_crop_to_the_box_around_the_card() {
+        // What the capture pipeline hands it: the bounding box, backing only
+        // in the corners.
+        let frame = card(5.0);
+        let (x, y, width, height) = sheet_bounds_on_backing(&frame, GRAY, false).unwrap();
+        let boxed = frame.crop_imm(x, y, width, height);
+        let measured = estimate_edge_skew(&boxed, GRAY).unwrap();
+        assert!((measured - 5.0).abs() < 0.35, "{measured}");
+
+        // And straightening by it leaves a card with no backing in its box.
+        let straight = rotate_degrees_colored(&boxed, -measured, GRAY);
+        let (_, _, width, height) = sheet_bounds_on_backing(&straight, GRAY, false).unwrap();
+        assert!(width.abs_diff(600) <= 8 && height.abs_diff(380) <= 8, "{width}x{height}");
+    }
+
+    #[test]
+    fn a_pale_card_and_a_steep_one_come_back_their_own_size() {
+        // Pale blue-gray, a little past the backing's tolerance, and cream.
+        for tone in [[200_u8, 210, 215], [236, 236, 215]] {
+            for turned in [3.0_f32, 15.0] {
+                let scene = RgbImage::from_fn(900, 700, |x, y| {
+                    image::Rgb(if (150..750).contains(&x) && (160..540).contains(&y) { tone } else { GRAY })
+                });
+                let frame = rotate_degrees_colored(&DynamicImage::ImageRgb8(scene), turned, GRAY);
+                let (x, y, width, height) = sheet_bounds_on_backing(&frame, GRAY, false).unwrap();
+                let boxed = frame.crop_imm(x, y, width, height);
+                let measured = estimate_edge_skew(&boxed, GRAY).unwrap();
+                assert!((measured - turned).abs() < 0.35, "{tone:?} turned {turned}: {measured}");
+                let straight = rotate_degrees_colored(&boxed, -measured, GRAY);
+                let (_, _, width, height) = sheet_bounds_on_backing(&straight, GRAY, false).unwrap();
+                assert!(width.abs_diff(600) <= 8 && height.abs_diff(380) <= 8, "{tone:?} turned {turned}: {width}x{height}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_the_colour_of_the_backing_cannot_be_measured() {
+        // Within the backing's tolerance: there is no edge to find, and the
+        // card is left alone (it is not trimmed either).
+        let scene = RgbImage::from_fn(900, 700, |x, y| {
+            image::Rgb(if (150..750).contains(&x) && (160..540).contains(&y) { [190, 198, 197] } else { GRAY })
+        });
+        let frame = rotate_degrees_colored(&DynamicImage::ImageRgb8(scene), 5.0, GRAY);
+        assert_eq!(estimate_edge_skew(&frame, GRAY), None);
+    }
+
+    #[test]
+    fn something_that_is_not_a_rectangle_is_not_straightened() {
+        // A triangle: its top edge and its left edge say different things.
+        let scene = RgbImage::from_fn(600, 600, |x, y| {
+            image::Rgb(if y > 100 && y < 500 && x > 100 && x < 100 + (y - 100) { [236; 3] } else { GRAY })
+        });
+        assert_eq!(estimate_edge_skew(&DynamicImage::ImageRgb8(scene), GRAY), None);
     }
 }

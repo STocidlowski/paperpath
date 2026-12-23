@@ -242,6 +242,51 @@ fn more_specific(earlier: BarcodeError, later: BarcodeError) -> BarcodeError {
 /// [`BarcodeError::NotLicense`] when a barcode decodes but is not an AAMVA
 /// record, or [`BarcodeError::Decode`] for a decoder failure.
 pub fn read_license_oriented(image: &DynamicImage) -> Result<(AamvaRecord, Orientation), BarcodeError> {
+    at_each_turn(image, read_as_given)
+}
+
+/// Offer `read` the image as captured and then at each other quarter turn,
+/// and answer with its first reading and the turn that rights the image as
+/// captured.
+fn at_each_turn<T>(
+    image: &DynamicImage,
+    read: impl Fn(&DynamicImage) -> Result<(T, Orientation), BarcodeError>,
+) -> Result<(T, Orientation), BarcodeError> {
+    let mut last = BarcodeError::NotFound;
+    // As captured first, then turned each other way. The decoder tries a
+    // symbol at every quarter turn by itself, and that is enough for a clean
+    // symbol; on real cards fed upside down or sideways it was not (found on
+    // an Epson ES-500W, 2026-12-22), so the image is turned for it as well.
+    for turned in [
+        Orientation::Upright,
+        Orientation::UpsideDown,
+        Orientation::Clockwise90,
+        Orientation::Anticlockwise90,
+    ] {
+        let candidate = image_ops::rotate(image, turned);
+        match read(&candidate) {
+            // `turn` rights the turned image; the two together right the
+            // image as captured.
+            Ok((record, turn)) => return Ok((record, then(turned, turn))),
+            Err(err) => last = more_specific(last, err),
+        }
+    }
+    Err(last)
+}
+
+/// One quarter turn followed by another, as one.
+const fn then(first: Orientation, second: Orientation) -> Orientation {
+    match (first.degrees_clockwise() + second.degrees_clockwise()) % 360 {
+        90 => Orientation::Clockwise90,
+        180 => Orientation::UpsideDown,
+        270 => Orientation::Anticlockwise90,
+        _ => Orientation::Upright,
+    }
+}
+
+/// Read a license from `image` the way up it is: upscaled first, then as it
+/// is.
+fn read_as_given(image: &DynamicImage) -> Result<(AamvaRecord, Orientation), BarcodeError> {
     // Upscale first — see the module docs. This ordering is measured, and the
     // intuitive one (native first, upscale as rescue) reads more cards wrong.
     let upscaled = image_ops::upscale_2x(image);
@@ -314,6 +359,56 @@ pub mod fixtures {
 
 #[cfg(test)]
 mod tests {
+    /// An image with one dark corner, so every quarter turn of it differs.
+    fn marked() -> DynamicImage {
+        DynamicImage::ImageLuma8(image::GrayImage::from_fn(40, 24, |x, y| {
+            image::Luma([if x < 8 && y < 6 { 0 } else { 255 }])
+        }))
+    }
+
+    #[test]
+    fn a_symbol_read_only_one_way_up_is_found_and_the_answer_rights_the_capture() {
+        use Orientation::{
+            Anticlockwise90,
+            Clockwise90,
+            UpsideDown,
+            Upright,
+        };
+        let upright = marked();
+        for fed in [Upright, Clockwise90, UpsideDown, Anticlockwise90] {
+            let captured = image_ops::rotate(&upright, fed);
+            // A reader that only manages the symbol the right way up, and one
+            // that only manages it a quarter turn round and says so.
+            let only_upright = |seen: &DynamicImage| {
+                if seen.as_bytes() == upright.as_bytes() && seen.width() == upright.width() {
+                    Ok(((), Upright))
+                } else {
+                    Err(BarcodeError::NotFound)
+                }
+            };
+            let quarter = image_ops::rotate(&upright, Clockwise90);
+            let only_quarter = |seen: &DynamicImage| {
+                if seen.as_bytes() == quarter.as_bytes() && seen.width() == quarter.width() {
+                    Ok(((), Anticlockwise90))
+                } else {
+                    Err(BarcodeError::NotFound)
+                }
+            };
+            for (name, turn) in [
+                ("upright", at_each_turn(&captured, only_upright).unwrap().1),
+                ("quarter", at_each_turn(&captured, only_quarter).unwrap().1),
+            ] {
+                let righted = image_ops::rotate(&captured, turn);
+                assert!(
+                    righted.as_bytes() == upright.as_bytes() && righted.width() == upright.width(),
+                    "fed {fed:?}, the {name} reader answered {turn:?}"
+                );
+            }
+        }
+        let never = |_: &DynamicImage| -> Result<((), Orientation), BarcodeError> { Err(BarcodeError::NotFound) };
+        assert!(at_each_turn(&upright, never).is_err());
+    }
+
     use super::*;
     use super::fixtures::{
         encode_pdf417,

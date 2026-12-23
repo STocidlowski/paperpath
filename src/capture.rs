@@ -195,6 +195,13 @@ pub struct CaptureOptions {
     /// widths below the paper level the lift starts
     /// ([`image_ops::whiten_threshold`]). `None` leaves pages as scanned.
     pub whiten_sigmas: Option<u8>,
+    /// For a [`CaptureKind::Card`]: straighten a card that went through
+    /// crooked, measuring its edges against the scanner's backing
+    /// ([`image_ops::estimate_edge_skew`]). Needs `trim`, and a backing the
+    /// card can be told from. On by default; unlike a document's skew this is
+    /// applied, because a card's edges are evidence and a crooked barcode is
+    /// harder to read.
+    pub straighten_cards: bool,
     /// Longest edge of each page's thumbnail, in pixels.
     pub thumbnail_edge: u32,
     /// Longest edge of a card's picture, in pixels.
@@ -209,6 +216,7 @@ impl Default for CaptureOptions {
             trim: true,
             read_license: false,
             whiten_sigmas: None,
+            straighten_cards: true,
             thumbnail_edge: DEFAULT_THUMBNAIL_EDGE,
             photo_edge: DEFAULT_PHOTO_EDGE,
         }
@@ -391,6 +399,42 @@ fn job_backing(pages: &[ScannedPage], options: &CaptureOptions) -> Option<FrameB
     any_side_is_black.then_some(FrameBacking::Dark)
 }
 
+/// Straighten a card that went through crooked, and trim it again.
+///
+/// `cropped` is the box around the card with backing still in its corners;
+/// `frame` is what it was scanned against, and `decoded` the whole frame, from
+/// which a black backing's own colour is read. The card's edges are measured
+/// against that colour, the box is turned the other way with its new corners
+/// filled to match, and the same trim is run again. A card on a white backing,
+/// one already straight, and one whose edges disagree come back as they were.
+fn straighten_card(cropped: DynamicImage, decoded: &DynamicImage, frame: FrameBacking, dpi: Option<u32>) -> DynamicImage {
+    let backing = match frame {
+        FrameBacking::Tone(tone) => tone,
+        FrameBacking::Dark => image_ops::measure_backing(decoded).unwrap_or([0; 3]),
+        FrameBacking::Light => return cropped,
+    };
+    let Some(angle) = image_ops::estimate_edge_skew(&cropped, backing) else {
+        // Straight already, or its edges could not be measured against this
+        // backing. Sizes and a colour only.
+        log::debug!(
+            "capture: a {}x{} card on backing {backing:?} is left as it lies",
+            cropped.width(),
+            cropped.height()
+        );
+        return cropped;
+    };
+    // An angle only: nothing about what is on the card.
+    log::info!("capture: a card was turned {angle:.1} degrees and is straightened");
+    let turned = image_ops::rotate_degrees_colored(&cropped, -angle, backing);
+    match frame {
+        FrameBacking::Tone(tone) => image_ops::sheet_bounds_on_backing(&turned, tone, false).map_or_else(
+            || turned.clone(),
+            |(x, y, width, height)| turned.crop_imm(x, y, width, height),
+        ),
+        other => image_ops::crop_to_frame_backing(&turned, other, dpi),
+    }
+}
+
 /// A page's whitening decision and thumbnails:
 /// `(threshold, thumbnail, width, height, original thumbnail)`.
 type Thumbnails = (Option<u8>, Vec<u8>, usize, usize, Vec<u8>);
@@ -480,7 +524,12 @@ pub fn prepare(pages: Vec<ScannedPage>, options: &CaptureOptions) -> Capture {
             Background::Light
         };
         let processed = if options.trim {
-            image_ops::crop_to_frame_backing(&decoded, frame, delivered_dpi(&page))
+            let cropped = image_ops::crop_to_frame_backing(&decoded, frame, delivered_dpi(&page));
+            if options.straighten_cards && options.kind == CaptureKind::Card {
+                straighten_card(cropped, &decoded, frame, delivered_dpi(&page))
+            } else {
+                cropped
+            }
         } else {
             decoded
         };
@@ -992,6 +1041,93 @@ mod card_tests {
         let no_license = card(vec![side(&card_face(), UpsideDown)]);
         assert!(no_license.license.is_none() && no_license.card_photo.is_none());
         assert!(!face_is_upright(&stored(&no_license.pages[0])), "nothing says which way up it is");
+    }
+
+    const GRAY: [u8; 3] = [178, 186, 185];
+
+    /// One side of a card as a gray-backed scanner delivers it: the side fed
+    /// `fed`, lying `skew` degrees off straight, with backing all round.
+    fn on_gray(side_image: &DynamicImage, fed: Orientation, skew: f32) -> ScannedPage {
+        let upright = image_ops::rotate(side_image, fed).to_rgb8();
+        let (width, height) = (upright.width() + 300, upright.height() + 300);
+        let scene = image::RgbImage::from_fn(width, height, |x, y| {
+            if (150..width - 150).contains(&x) && (150..height - 150).contains(&y) {
+                *upright.get_pixel(x - 150, y - 150)
+            } else {
+                image::Rgb(GRAY)
+            }
+        });
+        let turned = image_ops::rotate_degrees_colored(&DynamicImage::ImageRgb8(scene), skew, GRAY);
+        ScannedPage {
+            bytes: image_ops::encode_png(&turned).unwrap(),
+            content_type: "image/png",
+            delivered_dpi: Some(300),
+        }
+    }
+
+    fn trimmed_card(sides: Vec<ScannedPage>) -> Capture {
+        prepare(
+            sides,
+            &CaptureOptions {
+                kind: CaptureKind::Card,
+                read_license: true,
+                ..CaptureOptions::default()
+            },
+        )
+    }
+
+    #[test]
+    fn a_crooked_card_is_straightened_trimmed_and_read() {
+        use Orientation::{
+            Anticlockwise90,
+            Clockwise90,
+            UpsideDown,
+            Upright,
+        };
+        let back = card_back();
+        for (face_fed, back_fed, skew) in [
+            (Upright, Upright, 4.0_f32),
+            (Upright, Upright, -6.0),
+            (UpsideDown, UpsideDown, 3.0),
+            (Clockwise90, Anticlockwise90, -5.0),
+            (Anticlockwise90, Clockwise90, 8.0),
+        ] {
+            let capture = trimmed_card(vec![
+                on_gray(&card_face(), face_fed, skew),
+                on_gray(&back, back_fed, -skew),
+            ]);
+            assert!(capture.license.is_some(), "{face_fed:?} at {skew}: the barcode reads");
+            let [face, side] = capture.pages.as_slice() else {
+                panic!("two sides");
+            };
+            // Straight, upright, and trimmed to the card: its own size, give
+            // or take the resampling.
+            let [width, height] = face.pixel_size;
+            assert!(width.abs_diff(600) <= 10 && height.abs_diff(380) <= 10, "{face_fed:?} at {skew}: {width}x{height}");
+            let [width, height] = side.pixel_size;
+            assert!(
+                width.abs_diff(back.width()) <= 10 && height.abs_diff(back.height()) <= 10,
+                "{back_fed:?} at {skew}: {width}x{height}"
+            );
+            let stored_face = stored(face).to_luma8();
+            assert!(stored_face.get_pixel(30, 30).0[0] < 80, "{face_fed:?} at {skew}: upright");
+            assert!(capture.card_photo.is_some());
+        }
+    }
+
+    #[test]
+    fn straightening_can_be_switched_off() {
+        let capture = prepare(
+            vec![on_gray(&card_face(), Orientation::Upright, 6.0)],
+            &CaptureOptions {
+                kind: CaptureKind::Card,
+                straighten_cards: false,
+                ..CaptureOptions::default()
+            },
+        );
+        let [width, height] = capture.pages[0].pixel_size;
+        // Wider and taller than the 600 x 380 card: the box round it at 6 degrees.
+        assert!(width > 620 && height > 420, "the box around a crooked card: {width}x{height}");
     }
 
     #[test]
