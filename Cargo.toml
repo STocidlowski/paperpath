@@ -53,6 +53,15 @@ license = ["dep:rxing", "dep:chrono"]
 # Decode WebP as well as PNG, JPEG and BMP, for images that did not come from
 # a scanner.
 webp = ["image/webp"]
+# Only for the `windows_ocr_probe` example, which tries Windows' built-in text
+# recognition: the WinRT bindings it calls. Nothing in the library uses them,
+# and off Windows the feature adds nothing.
+ocr-windows = [
+    "windows/Globalization",
+    "windows/Graphics_Imaging",
+    "windows/Media_Ocr",
+    "windows/Storage_Streams",
+]
 
 [dependencies]
 thiserror = "2.0.17"
@@ -85,6 +94,10 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_LibraryLoader",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[[example]]
+name = "windows_ocr_probe"
+required-features = ["ocr-windows"]
 
 [dev-dependencies]
 # Tests draw their own license barcode; no real card is in the repository.

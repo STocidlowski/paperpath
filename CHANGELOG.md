@@ -25,6 +25,9 @@
   same bytes. A page under 3 or over 14,400 points a side is
   `PdfError::PageSize`. Files from drawn test pages and from scans pass veraPDF 1.30.4; the
   check is not automated. A plain file's bytes are unchanged.
+- Feature `ocr-windows` and the example `windows_ocr_probe`: a trial of
+  Windows' built-in text recognition (`Windows.Media.Ocr`). The feature only
+  turns on the bindings the example calls; the library has no OCR.
 
 ## 0.2.0 (2026-12-22)
 
