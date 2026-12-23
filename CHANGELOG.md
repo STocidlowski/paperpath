@@ -11,6 +11,9 @@
   each the size its resolution says. No text layer. A page is stored as a
   JPEG at quality 80 when that is smaller than storing it losslessly; a page
   that is already a JPEG, and a one-bit page, are placed as they are.
+  A JPEG whose EXIF says to turn it is decoded and turned, a PNG with a
+  transparent colour (`tRNS`) is put on white, and only baseline, extended
+  sequential and progressive JPEGs are placed undecoded.
   `pages_to_pdf_with` takes `PdfOptions`: `PdfCompression::Lossless` or
   another JPEG quality, `max_dpi` to store a finer scan with fewer pixels,
   and `PdfInfo` for a title, author, subject, keywords and creation date

@@ -73,7 +73,10 @@ pub enum PdfCompression {
     /// Store a page as a JPEG where that makes the file smaller.
     ///
     /// * A page that is already a JPEG is placed as it is: it is never
-    ///   compressed lossily a second time.
+    ///   compressed lossily a second time. One that cannot be placed (its EXIF
+    ///   says it is to be turned, it is in four inks, or it is of a kind a PDF
+    ///   reader does not decode) is decoded, turned upright, and stored
+    ///   losslessly.
     /// * A one-bit (black and white) PNG is placed as it is. JPEG smears
     ///   its edges, and it is already small.
     /// * Any other page is decoded and encoded as a JPEG: gray stays one
@@ -89,8 +92,9 @@ pub enum PdfCompression {
         quality: u8,
     },
     /// Store every pixel exactly. A JPEG and a plain PNG are placed without
-    /// being recompressed; anything else is decoded, put on white and stored
-    /// as a PNG's data. A colour page at 300 dpi is several megabytes.
+    /// being recompressed; anything else (see [`PdfCompression::Jpeg`] for the
+    /// JPEGs that cannot be placed) is decoded, put on white and stored as a
+    /// PNG's data. A colour page at 300 dpi is several megabytes.
     Lossless,
 }
 
@@ -293,7 +297,12 @@ pub fn pages_to_pdf_with(pages: &[ScannedPage], options: &PdfOptions) -> Result<
 /// Turn one page's bytes into an image object's data, and say how many pixels
 /// the page arrived with.
 fn embed(bytes: &[u8], dpi: u32, options: &PdfOptions) -> Result<(Embedded, (u32, u32)), String> {
-    if let Some(jpeg) = jpeg_as_it_is(bytes) {
+    let is_jpeg = bytes.starts_with(&[0xFF, 0xD8]);
+    // A camera stores a picture as its sensor lies and says in EXIF which way
+    // up it was held. A PDF reader does not read EXIF, so such a JPEG placed
+    // as it is would lie on its side: it is decoded and turned instead.
+    let turned = is_jpeg && image_ops::probe(bytes).is_ok_and(|probe| probe.exif_transformed);
+    if !turned && let Some(jpeg) = jpeg_as_it_is(bytes) {
         let source = (jpeg.width, jpeg.height);
         return Ok((jpeg, source));
     }
@@ -311,12 +320,17 @@ fn embed(bytes: &[u8], dpi: u32, options: &PdfOptions) -> Result<(Embedded, (u32
         }
         other => other,
     };
-    // A JPEG that could not be placed (four inks) has been through one lossy
-    // encode already. It is not given a second, by JPEG or by resampling.
-    let lossy_already = bytes.starts_with(&[0xFF, 0xD8]);
-    let (quality, limit) = if lossy_already { (None, None) } else { (quality, limit) };
+    // A JPEG that could not be placed (four inks, a frame a PDF reader does
+    // not decode, a picture to be turned) has been through one lossy encode
+    // already. It is not given a second, by JPEG or by resampling.
+    let (quality, limit) = if is_jpeg { (None, None) } else { (quality, limit) };
 
-    let decoded = image_ops::decode(bytes).map_err(|error| error.to_string())?;
+    let decoded = if turned {
+        image_ops::decode_oriented(bytes).map(|oriented| oriented.image)
+    } else {
+        image_ops::decode(bytes)
+    }
+    .map_err(|error| error.to_string())?;
     let source = (decoded.width(), decoded.height());
     let flat = image_ops::flatten_on_white(&decoded);
     drop(decoded);
@@ -360,7 +374,13 @@ fn embed(bytes: &[u8], dpi: u32, options: &PdfOptions) -> Result<(Embedded, (u32
     Ok((jpeg.unwrap_or(lossless), source))
 }
 
-/// A baseline or progressive JPEG in gray or RGB, placed whole.
+/// A baseline, extended sequential or progressive JPEG in gray or RGB, placed
+/// whole.
+///
+/// Those three (frame markers 0xC0, 0xC1 and 0xC2, all Huffman coded) are
+/// what a PDF reader's JPEG filter is specified to read: baseline since the
+/// first PDF, progressive since PDF 1.3. A lossless, hierarchical or
+/// arithmetic-coded frame answers [`None`] and takes the decode path.
 ///
 /// The frame header is read for the size and the number of components. Four
 /// components (CMYK, as some cameras and print tools write) answer [`None`]
@@ -386,9 +406,12 @@ fn jpeg_as_it_is(bytes: &[u8]) -> Option<Embedded> {
             continue;
         }
         let length = usize::from(u16::from_be_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]));
-        // Start of frame, every kind but the three that are not frames
-        // (0xC4 tables, 0xC8 reserved, 0xCC arithmetic conditioning).
-        if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+        // Every other start of frame; 0xC4 (tables), 0xC8 (reserved) and 0xCC
+        // (arithmetic conditioning) are in the range and are not frames.
+        if matches!(marker, 0xC3..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            return None;
+        }
+        if matches!(marker, 0xC0..=0xC2) {
             let precision = *bytes.get(at + 2)?;
             let height = u32::from(u16::from_be_bytes([*bytes.get(at + 3)?, *bytes.get(at + 4)?]));
             let width = u32::from(u16::from_be_bytes([*bytes.get(at + 5)?, *bytes.get(at + 6)?]));
@@ -421,7 +444,8 @@ fn jpeg_as_it_is(bytes: &[u8]) -> Option<Embedded> {
 /// a PDF reader to undo PNG's row filters.
 ///
 /// Plain: gray or RGB, 1 to 8 bits a sample, not interlaced. A palette, an
-/// alpha channel, 16-bit samples and interlacing answer [`None`].
+/// alpha channel, one colour marked as transparent (`tRNS`), 16-bit samples
+/// and interlacing answer [`None`].
 fn png_as_it_is(bytes: &[u8]) -> Option<Embedded> {
     const SIGNATURE: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     let mut rest = bytes.strip_prefix(SIGNATURE)?;
@@ -446,6 +470,7 @@ fn png_as_it_is(bytes: &[u8]) -> Option<Embedded> {
                 }
                 header = Some((width, height, bits, channels));
             }
+            b"tRNS" => return None,
             b"IDAT" => data.extend_from_slice(body),
             b"IEND" => break,
             _ => {}
@@ -733,6 +758,11 @@ mod tests {
 
     /// A gray PNG of `bits` a sample round `zlib`.
     fn png(bits: u8, width: u32, height: u32, zlib: &[u8]) -> Vec<u8> {
+        png_with(bits, width, height, None, zlib)
+    }
+
+    /// [`png`], with one gray level marked as transparent.
+    fn png_with(bits: u8, width: u32, height: u32, transparent: Option<u16>, zlib: &[u8]) -> Vec<u8> {
         let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
         let mut chunk = |kind: &[u8; 4], body: &[u8]| {
             png.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
@@ -745,6 +775,9 @@ mod tests {
         header.extend_from_slice(&height.to_be_bytes());
         header.extend_from_slice(&[bits, 0, 0, 0, 0]);
         chunk(b"IHDR", &header);
+        if let Some(level) = transparent {
+            chunk(b"tRNS", &level.to_be_bytes());
+        }
         chunk(b"IDAT", zlib);
         chunk(b"IEND", &[]);
         png
@@ -862,6 +895,59 @@ mod tests {
             assert!(pdf.windows(jpeg.len()).any(|window| window == jpeg), "byte for byte");
             assert!(body.contains("/MediaBox [0 0 86.40 57.60]"));
         }
+    }
+
+    #[test]
+    fn a_jpeg_a_reader_would_show_wrongly_is_decoded_and_not_placed() {
+        let wide = DynamicImage::ImageRgb8(RgbImage::from_fn(240, 160, |x, _| Rgb([if x < 120 { 20 } else { 230 }, 90, 90])));
+        let jpeg = image_ops::encode_jpeg(&wide, 95).unwrap();
+        let as_page = |bytes: Vec<u8>| ScannedPage {
+            bytes,
+            content_type: "image/jpeg",
+            delivered_dpi: Some(200),
+        };
+
+        // EXIF says "turn me a quarter clockwise": an APP1 segment after the
+        // start-of-image marker, holding a one-entry TIFF directory.
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".to_vec();
+        let mut held_sideways = jpeg[..2].to_vec();
+        held_sideways.extend_from_slice(&[0xFF, 0xE1]);
+        held_sideways.extend_from_slice(&u16::try_from(exif.len() + 2).unwrap().to_be_bytes());
+        held_sideways.append(&mut exif);
+        held_sideways.extend_from_slice(&jpeg[2..]);
+        let pdf = pages_to_pdf(&[as_page(held_sideways.clone())]).unwrap();
+        let body = text(&pdf);
+        assert!(body.contains("/Width 160 /Height 240 /ColorSpace /DeviceRGB"), "upright");
+        assert!(body.contains("/MediaBox [0 0 57.60 86.40]"));
+        assert!(body.contains("/FlateDecode") && !body.contains("/DCTDecode"), "and not made a JPEG a second time");
+
+        // A frame kind a PDF reader is not asked to decode (here the marker of
+        // an arithmetic-coded one) is not placed either.
+        let frame = jpeg.windows(2).position(|marker| marker == [0xFF, 0xC0]).unwrap();
+        assert!(jpeg_as_it_is(&jpeg).is_some());
+        for kind in [0xC3, 0xC5, 0xC9, 0xCA, 0xCF] {
+            let mut other = jpeg.clone();
+            other[frame + 1] = kind;
+            assert!(jpeg_as_it_is(&other).is_none(), "{kind:#X}");
+        }
+        for kind in [0xC1, 0xC2] {
+            let mut other = jpeg.clone();
+            other[frame + 1] = kind;
+            assert!(jpeg_as_it_is(&other).is_some(), "{kind:#X}");
+        }
+    }
+
+    #[test]
+    fn a_png_with_a_transparent_colour_is_flattened_and_not_placed() {
+        // Black marked as transparent: on white paper it is white.
+        let inked = GrayImage::from_fn(60, 40, |x, _| Luma([if x < 30 { 0 } else { 120 }]));
+        let plain = image_ops::encode_png(&DynamicImage::ImageLuma8(inked)).unwrap();
+        let zlib = png_as_it_is(&plain).expect("a plain PNG").data;
+        let keyed = png_with(8, 60, 40, Some(0), &zlib);
+        assert!(png_as_it_is(&keyed).is_none());
+        let (embedded, _) = embed(&keyed, DEFAULT_DPI, &lossless()).unwrap();
+        let stored = image_ops::decode(&png(8, 60, 40, &embedded.data)).unwrap().to_luma8();
+        assert_eq!((stored.get_pixel(5, 5).0, stored.get_pixel(50, 5).0), ([255], [120]));
     }
 
     #[test]
