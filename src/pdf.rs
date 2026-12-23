@@ -133,7 +133,7 @@ pub struct PdfOptions {
     /// [`PdfCompression`] is chosen: a 600 dpi page under `Some(300)` is
     /// stored with half the pixels each way, a quarter of the data. Its size
     /// on paper does not change. A page that is already a JPEG and a one-bit
-    /// page are left as they are, as is any page at or under the limit. Zero
+    /// page are never resampled, nor is any page at or under the limit. Zero
     /// is read as no limit.
     pub max_dpi: Option<u32>,
     /// What the file says about itself. Nothing but its producer by default.
