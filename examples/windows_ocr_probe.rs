@@ -11,8 +11,10 @@
 //! For each image it prints the size, the lines and words recognised, the
 //! angle the engine read the text at, and how long decoding and recognising
 //! took. `--text` prints the recognised text and `--tsv` a row a word (line,
-//! word, left, top, width, height, text), with boxes in the pixels of the
-//! image as it was given. `--lang TAG` picks a recogniser (`en-US`); without
+//! word, left, top, width, height, text). The boxes are in pixels of the
+//! image once it is turned upright by the angle printed, which is how the
+//! engine gives them: on a skewed page they are not where the words are in
+//! the image as it was given. `--lang TAG` picks a recogniser (`en-US`); without
 //! it the user's own languages choose. `--turn 90|180|270` turns the image
 //! clockwise first, to see what the engine makes of a page fed sideways.
 //!

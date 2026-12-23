@@ -141,7 +141,7 @@ unless `PdfOptions::info` is filled in.
 keeping: the same pages, plus an XMP packet, an sRGB output intent (a 456-byte
 CC0 profile from [Compact ICC Profiles](https://github.com/saucecontrol/Compact-ICC-Profiles))
 and a file identifier worked out from the content, about 1.7 KB in all. What
-was validated: eleven files written from drawn test pages (gray, colour and
+was validated: ten files written from drawn test pages (gray, colour and
 one-bit; stored as JPEG, losslessly, and as JPEGs placed unchanged; one page
 and several mixed; with and without document information, including
 non-ASCII text) and two written from 300 dpi scans passed veraPDF 1.30.4's
