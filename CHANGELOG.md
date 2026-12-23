@@ -7,6 +7,9 @@
   `encode_rendered_page`, and `ink_to_gray_png` for a mark such as a
   signature.
 - Feature `webp`: decode WebP as well.
+- `pdf`: `pages_to_pdf` writes scanned pages as one PDF, an image a page,
+  each the size its resolution says. JPEGs and plain PNGs are placed without
+  being recompressed. No text layer.
 
 ## 0.2.0 (2026-12-22)
 

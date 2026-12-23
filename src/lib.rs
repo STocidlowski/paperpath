@@ -10,6 +10,7 @@ pub mod image_ops;
 #[cfg(feature = "license")]
 pub mod license;
 mod orientation;
+pub mod pdf;
 pub mod profile;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sane;

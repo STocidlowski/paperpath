@@ -115,6 +115,9 @@ whitening level, a straighten and a quarter turn to a kept page and picks the
 smaller of PNG and JPEG for a large one, and `inspect_rgba` renders the same
 result small for showing first.
 
+`paperpath::pdf::pages_to_pdf` writes pages as one PDF, an image a page at the
+size its resolution says, for sending or printing. It has no text layer.
+
 ## Reading a license
 
 With the `license` feature, a card capture reads the PDF417 barcode on a
