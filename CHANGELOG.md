@@ -34,9 +34,22 @@
   compression mode; a page without words, and a file without any, is byte for
   byte what it was. Checked with veraPDF 1.30.4 (PDF/A-2b), and read back
   with pypdf, Poppler, xpdf and Ghostscript.
-- Feature `ocr-windows` and the example `windows_ocr_probe`: a trial of
-  Windows' built-in text recognition (`Windows.Media.Ocr`). The feature only
-  turns on the bindings the example calls; the library has no OCR.
+- `ocr` (feature `ocr`): `ocr::recognize` reads the words on a page image
+  into a `PageText`, and `ocr::availability` says which engine there is and
+  its languages. Windows uses its built-in `Windows.Media.Ocr` (unpackaged,
+  which Microsoft does not document as supported); Linux runs a `tesseract`
+  program if one is installed, the page on its standard input; wasm and
+  builds without the feature answer `OcrError::NotAvailable`. Nothing is
+  bundled. Rectangles come back in the given image's pixels after any
+  downscale, straightening or turn, and `OcrOptions::detect_orientation`
+  (on by default) finds a page that is upside down or on its side by
+  comparing readings. Words are never logged or shown by `{:?}`.
+- `pdf`: `searchable_pdf` reads each page and writes the text layer; a page
+  that cannot be read is written without one and reported
+  (`PageSearch`), and a missing recogniser never fails the file.
+- The `ocr-windows` feature and the `windows_ocr_probe` example are now the
+  `ocr` feature and `ocr_probe`, which uses the public API on any platform.
+- `worker`: a timing-sensitive test waits for what it expects.
 
 ## 0.2.0 (2026-12-22)
 

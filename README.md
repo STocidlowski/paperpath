@@ -150,17 +150,79 @@ validate your own output where conformance is relied on.
 
 ## A searchable PDF
 
-`pdf::pages_to_pdf_with_text` takes, beside the pages, the words on each and
-where they are (`PageText`: a `Word` is its text and its rectangle in the
-page image's pixels), and writes them as invisible text over the image, so a
-PDF reader can find and select them. It works in plain and PDF/A-2b files and
-with every compression setting; a page given no words is stored exactly as
-before. The words are written in the order given, in an embedded font whose
-one glyph draws nothing (572 bytes, see the licence section), and cost about
-3.4 KB a file and 13 bytes a word.
+`pdf::searchable_pdf` writes the same file with each page's words as
+invisible text over its image, so a PDF reader can find and select them:
 
-**The text is for search only.** It is whatever a recogniser made of the
-page; nothing should take a name, a date, a dose or a number from it.
+```rust,no_run
+use paperpath::{ocr::OcrOptions, pdf::{PageSearch, PdfOptions, searchable_pdf}};
+# let pages: Vec<paperpath::ScannedPage> = todo!();
+let made = searchable_pdf(&pages, &PdfOptions::default(), &OcrOptions::default())?;
+for (number, page) in made.pages.iter().enumerate() {
+    if let PageSearch::NotRead(reason) = page {
+        println!("page {} is not searchable: {reason}", number + 1);
+    }
+}
+std::fs::write("scan.pdf", &made.pdf)?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+**The text is for search only.** It is what a recogniser made of the page,
+and recognisers are wrong most often where it matters: on drawn test pages
+Windows' recogniser read `ICD-10` as `ICD-IO` and `E11.9` as `El 1.9` in
+every font and `10 mg` as `IO mg` in one, and Tesseract read `E11.9` as
+`H11.9` in another. Take no name,
+date, dose, code or amount from it. It also makes whatever is on the page
+copyable by anyone the file is sent to.
+
+Where the words come from (`paperpath::ocr`, feature `ocr`; nothing is
+bundled):
+
+| Platform | Engine | When it is missing |
+|---|---|---|
+| Windows 10 and 11 | `Windows.Media.Ocr`, built in; reads the languages Windows has recognisers for | `OcrError::NoLanguage`, or `EngineMissing` if the component cannot be started |
+| Linux, other Unix | the `tesseract` program on `PATH` (`tesseract-ocr` and a language package); the page goes to it on standard input and never to a disk | `OcrError::EngineMissing` |
+| wasm, or without the feature | none | `OcrError::NotAvailable` |
+
+A page that cannot be read is still written, as its image, and
+`SearchablePdf::pages` says which and why; a missing recogniser never fails
+the file. `ocr::availability()` says beforehand what there is.
+`ocr::recognize` reads one image, and `pdf::pages_to_pdf_with_text` writes
+words from any source (`PageText`, `Word`: text and a rectangle in the page
+image's pixels). The words always come back in the given image's own frame:
+a page that had to be made smaller, straightened or turned to be read has its
+rectangles put back, with `PageText::rotation` for the writer.
+
+Things to know:
+
+* **Microsoft documents `Windows.Media.Ocr` as supported only for packaged
+  (MSIX) desktop apps.** This crate calls it from an ordinary program, which
+  works on the Windows 11 it was tried on and in Microsoft's own Rust sample,
+  and is not what the documentation promises.
+* **Neither engine says a page is upside down**; it returns rubbish. By
+  default (`OcrOptions::detect_orientation`) the busiest third of the page is
+  read again upside down, and a page that reads thinly is read on its sides,
+  and the best reading is kept. On 28 drawn pages at each of the four turns
+  that put the words on the print every time with both engines. It adds
+  about half a reading to an upright page: switch it off for pages already
+  known to be upright.
+* **Time and size**, a letter page of 350 words at 300 dpi: about 0.45 s more
+  with Windows' recogniser and 2.1 to 2.8 s more with Tesseract 5.5; the text
+  adds about 8 KB to a one-page file (3.4 KB for the font and its maps, once
+  a file, and about 13 bytes a word).
+* The two engines read differently, so the same scan made searchable on two
+  platforms does not hold the same words.
+
+What was checked, on pages drawn for the purpose (Arial, Times New Roman and
+Courier New at 9, 11 and 14 pt; prose, numbers, dates, drug lines and codes):
+words given to the writer came back from pypdf, Poppler, xpdf and
+Ghostscript, at the positions given, upright and at each quarter turn; the
+PDF/A-2b files passed veraPDF 1.30.4; and of the words drawn, the share
+pypdf found in the finished file was 97% with Windows' recogniser (88% for
+9 pt at 200 dpi, where thin Courier New breaks up) and 99% or more at every
+size with Tesseract 5.5.0, which was run in a Debian 13 container and on no
+other Linux. Nothing was measured on
+handwriting, stamps, faxes or forms, in any language but English, or on any
+Windows but one Windows 11 machine.
 
 ## Reading a license
 
