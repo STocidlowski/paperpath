@@ -9,6 +9,7 @@ pub mod dpi;
 pub mod image_ops;
 #[cfg(feature = "license")]
 pub mod license;
+pub mod ocr;
 mod orientation;
 pub mod pdf;
 pub mod profile;

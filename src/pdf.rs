@@ -10,7 +10,8 @@
 //! [`pages_to_pdf_with_text`] also takes the words on each page and where
 //! they are ([`PageText`]), and writes them as invisible text over the image
 //! so that a reader can find and select them. Where the words come from is
-//! the caller's business. **The text is for
+//! the caller's business; [`searchable_pdf`] gets them from [`crate::ocr`],
+//! where this build and this machine have a recogniser. **The text is for
 //! finding a document and nothing else**: it is a recogniser's guess, wrong
 //! most often in exactly the digits and codes that matter, and nothing should
 //! be read out of it as a name, a date, a dose or a number.
@@ -54,6 +55,11 @@ use crate::{
     backend::ScannedPage,
     dpi::header_dpi,
     image_ops,
+    ocr::{
+        self,
+        OcrError,
+        OcrOptions,
+    },
 };
 
 /// The resolution assumed for a page that says none: a letter sheet scanned at
@@ -522,6 +528,98 @@ pub fn pages_to_pdf_with_text(pages: &[ScannedPage], texts: &[Option<PageText>],
         placed.push(Placed { image, source, dpi, text });
     }
     Ok(write(&placed, &astral, &options.info, options.conformance))
+}
+
+/// What became of one page's text in [`searchable_pdf`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PageSearch {
+    /// The page was read and its words are in the file: it can be searched.
+    Searchable {
+        /// How many words were found.
+        words: usize,
+    },
+    /// The page was read and no words were found on it: a blank side, a
+    /// picture, or print the recogniser could make nothing of.
+    NoWords,
+    /// The page was not read, and is in the file as its image alone.
+    NotRead(OcrError),
+}
+
+/// A PDF from [`searchable_pdf`], and what was done for each page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SearchablePdf {
+    /// The file.
+    pub pdf: Vec<u8>,
+    /// For each page in order, whether its text is in the file.
+    pub pages: Vec<PageSearch>,
+}
+
+impl SearchablePdf {
+    /// How many pages have their words in the file.
+    #[must_use]
+    pub fn searchable_pages(&self) -> usize {
+        self.pages.iter().filter(|page| matches!(page, PageSearch::Searchable { .. })).count()
+    }
+}
+
+/// Write `pages` as one PDF as [`pages_to_pdf_with`] does, reading each page's
+/// words with [`ocr::recognize`] and writing them as
+/// [`pages_to_pdf_with_text`] does.
+///
+/// **Recognition never fails the file.** A page that cannot be read (no
+/// recogniser in this build or on this machine, no language, a recogniser
+/// that failed or ran out of time) is written as its image, exactly as
+/// [`pages_to_pdf_with`] writes it, and [`SearchablePdf::pages`] says so with
+/// the reason, for the application to tell whoever is waiting. When there is
+/// nothing to read with at all, the first page finds that out and the rest
+/// are not tried.
+///
+/// It blocks for as long as reading every page takes: see
+/// [`ocr::recognize`]. The text is for search only; see the module's note.
+///
+/// # Errors
+/// As [`pages_to_pdf_with`].
+pub fn searchable_pdf(pages: &[ScannedPage], options: &PdfOptions, recognition: &OcrOptions) -> Result<SearchablePdf, PdfError> {
+    searchable_pdf_by(pages, options, &|image| ocr::recognize(image, recognition))
+}
+
+/// [`searchable_pdf`] over any recogniser.
+fn searchable_pdf_by(pages: &[ScannedPage], options: &PdfOptions, recognize: &dyn Fn(&DynamicImage) -> Result<PageText, OcrError>) -> Result<SearchablePdf, PdfError> {
+    let mut texts = Vec::with_capacity(pages.len());
+    let mut outcomes = Vec::with_capacity(pages.len());
+    // Set once there is found to be nothing to read with.
+    let mut nothing_to_read_with: Option<OcrError> = None;
+    for page in pages {
+        let read = match &nothing_to_read_with {
+            Some(reason) => Err(reason.clone()),
+            // The same picture `embed` places: a JPEG that says it is to be
+            // turned is read turned, so the words land on the page as shown.
+            None => image_ops::decode_oriented(&page.bytes)
+                .map_err(|error| OcrError::Failed {
+                    detail: format!("the page could not be decoded: {error}"),
+                })
+                .and_then(|decoded| recognize(&decoded.image)),
+        };
+        let (text, outcome) = match read {
+            Ok(text) if text.words.is_empty() => (None, PageSearch::NoWords),
+            Ok(text) => {
+                let words = text.words.len();
+                (Some(text), PageSearch::Searchable { words })
+            }
+            Err(error) => {
+                if matches!(error, OcrError::NotAvailable | OcrError::EngineMissing { .. } | OcrError::NoLanguage { .. }) {
+                    nothing_to_read_with = Some(error.clone());
+                }
+                (None, PageSearch::NotRead(error))
+            }
+        };
+        texts.push(text);
+        outcomes.push(outcome);
+    }
+    let pdf = pages_to_pdf_with_text(pages, &texts, options)?;
+    Ok(SearchablePdf { pdf, pages: outcomes })
 }
 
 /// Turn one page's bytes into an image object's data, and say how many pixels
@@ -2084,6 +2182,55 @@ mod tests {
     /// The width the first image in `pdf` is stored with.
     fn text_of_width(pdf: &[u8]) -> u32 {
         text(pdf).split("/Subtype /Image /Width ").nth(1).and_then(|rest| rest.split(' ').next()).and_then(|digits| digits.parse().ok()).expect("an image")
+    }
+
+    #[test]
+    fn a_page_that_cannot_be_read_is_still_written_and_the_answer_says_which() {
+        use std::cell::Cell;
+
+        // A recogniser that reads the first page, finds nothing on the
+        // second, fails on the third and would read the fourth.
+        let pages = [gray(100, 100), gray(110, 100), gray(120, 100), gray(130, 100)].map(|image| page(&image, Some(100)));
+        let asked = Cell::new(0);
+        let recognize = |image: &DynamicImage| {
+            asked.set(asked.get() + 1);
+            match image.width() {
+                110 => Ok(PageText::default()),
+                120 => Err(OcrError::TimedOut { seconds: 120 }),
+                _ => Ok(words(&["word", "another"])),
+            }
+        };
+        let made = searchable_pdf_by(&pages, &archival(), &recognize).unwrap();
+        assert_eq!(
+            made.pages,
+            [
+                PageSearch::Searchable { words: 2 },
+                PageSearch::NoWords,
+                PageSearch::NotRead(OcrError::TimedOut { seconds: 120 }),
+                PageSearch::Searchable { words: 2 }
+            ]
+        );
+        assert_eq!((made.searchable_pages(), asked.get()), (2, 4));
+        assert_eq!(assert_well_formed(&made.pdf), 2 + 4 * 3 + 6 + 2 + 1);
+        let texts = [Some(words(&["word", "another"])), None, None, Some(words(&["word", "another"]))];
+        assert_eq!(made.pdf, pages_to_pdf_with_text(&pages, &texts, &archival()).unwrap());
+
+        // Nothing to read with: found out once, every page written as it
+        // would have been without, and the file not failed for it.
+        asked.set(0);
+        let missing = |_: &DynamicImage| {
+            asked.set(asked.get() + 1);
+            Err(OcrError::EngineMissing { detail: "there is no `tesseract` program".to_owned() })
+        };
+        let made = searchable_pdf_by(&pages, &PdfOptions::default(), &missing).unwrap();
+        assert_eq!((made.searchable_pages(), asked.get()), (0, 1));
+        assert!(made.pages.iter().all(|page| matches!(page, PageSearch::NotRead(OcrError::EngineMissing { .. }))));
+        assert_eq!(made.pdf, pages_to_pdf(&pages).unwrap());
+
+        // What fails the file is what fails it without recognition.
+        assert_eq!(searchable_pdf_by(&[], &PdfOptions::default(), &missing), Err(PdfError::NoPages));
+        let junk = [png_page(b"not an image".to_vec(), None)];
+        assert!(matches!(searchable_pdf_by(&junk, &PdfOptions::default(), &missing), Err(PdfError::Page { number: 1, .. })));
     }
 
     #[test]

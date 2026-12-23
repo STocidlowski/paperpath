@@ -187,12 +187,9 @@ impl SaneCliBackend {
     /// Maps a missing executable to [`ScanError::BackendMissing`] rather than a
     /// bare I/O error, and kills the child if `timeout` expires.
     ///
-    /// Both pipes are drained on their own threads. Waiting on a child while
-    /// its stderr fills the pipe buffer deadlocks, and `scanimage` is chatty
-    /// enough on a long batch to reach that buffer.
-    ///
-    /// Nothing here waits without a limit once the child has exited or been
-    /// killed: see [`collect`] and [`reap`].
+    /// Both pipes are drained on their own threads ([`wait_bounded`]).
+    /// Waiting on a child while its stderr fills the pipe buffer deadlocks,
+    /// and `scanimage` is chatty enough on a long batch to reach that buffer.
     fn run(&self, args: &[&str], timeout: Duration) -> Result<Output, ScanError> {
         // The one place a scanner program is started, so the one place that
         // can prove no unit test starts the real one: two did, through the
@@ -204,7 +201,7 @@ impl SaneCliBackend {
             "a unit test must not run the real `{SCANIMAGE}`"
         );
 
-        let mut child = Command::new(&self.program)
+        let child = Command::new(&self.program)
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -221,67 +218,84 @@ impl SaneCliBackend {
                 }
             })?;
 
-        let stdout = drain(child.stdout.take());
-        let stderr = drain(child.stderr.take());
-        let deadline = Instant::now().checked_add(timeout);
+        wait_bounded(child, &self.program, timeout).map_err(|ended| match ended {
+            ChildEnded::Unwaitable { detail } => ScanError::Io { detail },
+            ChildEnded::TimedOut => ScanError::TimedOut {
+                seconds: timeout.as_secs(),
+            },
+        })
+    }
+}
 
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let (stdout, stdout_ended) = collect(&stdout, DRAIN_QUIET, DRAIN_LIMIT);
-                    let (stderr, stderr_ended) = collect(&stderr, DRAIN_QUIET, DRAIN_LIMIT);
-                    if !(stdout_ended && stderr_ended) {
-                        // Byte counts only, never what was printed.
-                        log::warn!(
-                            "scanner: `{}` exited but something it started still holds its output open; continuing with the {} + {} bytes it wrote",
-                            self.program,
-                            stdout.len(),
-                            stderr.len()
-                        );
-                    }
-                    return Ok(Output { status, stdout, stderr });
+/// How a child that gave no [`Output`] ended.
+pub(crate) enum ChildEnded {
+    /// It could not be waited on.
+    Unwaitable {
+        /// What the system said.
+        detail: String,
+    },
+    /// Its deadline passed and it was stopped.
+    TimedOut,
+}
+
+/// Wait for `child`, started from `program` with both its output pipes
+/// captured, for at most `timeout`, and kill it then.
+///
+/// Both pipes are drained on their own threads. Nothing here waits without
+/// a limit once the child has exited or been killed: see [`collect`] and
+/// [`reap`]. What the child wrote is never logged, only how much.
+pub(crate) fn wait_bounded(mut child: Child, program: &str, timeout: Duration) -> Result<Output, ChildEnded> {
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let deadline = Instant::now().checked_add(timeout);
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let (stdout, stdout_ended) = collect(&stdout, DRAIN_QUIET, DRAIN_LIMIT);
+                let (stderr, stderr_ended) = collect(&stderr, DRAIN_QUIET, DRAIN_LIMIT);
+                if !(stdout_ended && stderr_ended) {
+                    // Byte counts only, never what was printed.
+                    log::warn!(
+                        "scanner: `{program}` exited but something it started still holds its output open; continuing with the {} + {} bytes it wrote",
+                        stdout.len(),
+                        stderr.len()
+                    );
                 }
-                Ok(None) => {}
-                Err(err) => {
-                    if let Err(kill) = child.kill() {
-                        log::debug!("scanner: could not stop an unwaitable child: {kill}");
-                    }
-                    return Err(ScanError::Io {
-                        detail: err.to_string(),
-                    });
-                }
+                return Ok(Output { status, stdout, stderr });
             }
-
-            // An overflowed deadline is treated as already expired: the failure
-            // mode of a bad clock should be a stopped scan, never an unbounded
-            // wait holding the worker thread.
-            if deadline.is_none_or(|at| Instant::now() >= at) {
-                // A kill that fails is worth knowing about: it means the
-                // deadline did not actually reclaim anything, and the next
-                // scan will be competing with a process still holding the
-                // device.
-                if let Err(err) = child.kill() {
-                    log::debug!("scanner: could not stop the timed-out child: {err}");
+            Ok(None) => {}
+            Err(err) => {
+                if let Err(kill) = child.kill() {
+                    log::debug!("scanner: could not stop an unwaitable child: {kill}");
                 }
-                reap(child, REAP_GRACE);
-                // The pipes are deliberately *not* read to their end. Killing
-                // a child does not kill its own children, and any orphan that
-                // inherited the pipe keeps it open: joining the drains here
-                // once took 29 s to return a 300 ms timeout. Returning drops
-                // the receivers, which costs a thread until the pipe closes
-                // on its own, a far cheaper price than the worker thread.
-                log::warn!(
-                    "scanner: `{}` exceeded its {}s deadline and was stopped",
-                    self.program,
-                    timeout.as_secs()
-                );
-                return Err(ScanError::TimedOut {
-                    seconds: timeout.as_secs(),
-                });
+                return Err(ChildEnded::Unwaitable { detail: err.to_string() });
             }
-
-            thread::sleep(POLL_INTERVAL);
         }
+
+        // An overflowed deadline is treated as already expired: the failure
+        // mode of a bad clock should be a stopped scan, never an unbounded
+        // wait holding the worker thread.
+        if deadline.is_none_or(|at| Instant::now() >= at) {
+            // A kill that fails is worth knowing about: it means the
+            // deadline did not actually reclaim anything, and the next
+            // scan will be competing with a process still holding the
+            // device.
+            if let Err(err) = child.kill() {
+                log::debug!("scanner: could not stop the timed-out child: {err}");
+            }
+            reap(child, REAP_GRACE);
+            // The pipes are deliberately *not* read to their end. Killing
+            // a child does not kill its own children, and any orphan that
+            // inherited the pipe keeps it open: joining the drains here
+            // once took 29 s to return a 300 ms timeout. Returning drops
+            // the receivers, which costs a thread until the pipe closes
+            // on its own, a far cheaper price than the worker thread.
+            log::warn!("scanner: `{program}` exceeded its {}s deadline and was stopped", timeout.as_secs());
+            return Err(ChildEnded::TimedOut);
+        }
+
+        thread::sleep(POLL_INTERVAL);
     }
 }
 
