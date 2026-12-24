@@ -1,6 +1,6 @@
 [package]
 name = "paperpath"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Drive document scanners directly: WIA 2.0 and TWAIN on Windows, SANE (scanimage) on Linux, behind one small blocking trait."
 license = "MIT OR Apache-2.0"
@@ -9,17 +9,17 @@ keywords = ["scanner", "twain", "wia", "sane", "scanning"]
 categories = ["hardware-support", "multimedia::images", "os::windows-apis"]
 repository = "https://github.com/STocidlowski/paperpath"
 include = [
-    "src/**/*.rs",
+    "/src/**/*.rs",
     # The orientation fixture test and its drawn pages (1.7 MB) stay in the
     # repository.
-    "tests/twain_*.rs",
-    "examples/**/*.rs",
-    "tools/gen_twain_abi.py",
-    "Cargo.toml",
-    "README.md",
-    "CHANGELOG.md",
-    "LICENSE-MIT",
-    "LICENSE-APACHE",
+    "/tests/twain_*.rs",
+    "/examples/**/*.rs",
+    "/tools/gen_twain_abi.py",
+    "/Cargo.toml",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
 ]
 
 # Stands alone even when checked out inside another workspace's directory.

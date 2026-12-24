@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-24)
 
 - `image_ops`: reading images that did not come from a scanner
   (`decode_oriented`, `probe`, `flatten_on_white`, `resize_to`, `has_colour`),
@@ -47,8 +47,8 @@
 - `pdf`: `searchable_pdf` reads each page and writes the text layer; a page
   that cannot be read is written without one and reported
   (`PageSearch`), and a missing recogniser never fails the file.
-- The `ocr-windows` feature and the `windows_ocr_probe` example are now the
-  `ocr` feature and `ocr_probe`, which uses the public API on any platform.
+- Example `ocr_probe` reads image files with whatever recogniser the build
+  has, and `to_pdf --searchable` writes a searchable file.
 - `worker`: a timing-sensitive test waits for what it expects.
 
 ## 0.2.0 (2026-12-22)
