@@ -45,6 +45,9 @@ fn map_error(err: &WiaError) -> ScanError {
         WiaError::PaperJam => ScanError::FeederJammed,
         WiaError::DeviceOffline => ScanError::Offline,
         WiaError::Cancelled => ScanError::Cancelled,
+        // The detail alone: the neutral error already says the scanner reported
+        // it, and saying so twice only pushed the reason off the end of a toast.
+        WiaError::Driver { detail } => ScanError::Backend { detail: detail.clone() },
         // No neutral equivalent; the message is carried so the operator still
         // reads the driver's own reason.
         other => ScanError::Backend {

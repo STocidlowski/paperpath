@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- WIA: a driver failure with no reason (`E_FAIL`) now says to check the feeder
+  for a jam or a misfed page, in place of Windows' "Unspecified error". Some
+  drivers answer a jam this way.
+- WIA: a driver error is no longer introduced twice ("The scanner reported an
+  error: the scanner driver reported an error: …").
+
 ## 0.3.0 (2026-12-24)
 
 - `image_ops`: reading images that did not come from a scanner

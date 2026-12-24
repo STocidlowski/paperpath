@@ -678,11 +678,52 @@ fn classify(err: &windows::core::Error) -> WiaError {
 fn driver_error(err: &windows::core::Error) -> WiaError {
     let (code, message) = (err.code().0, err.message());
     WiaError::Driver {
-        detail: if message.trim().is_empty() {
-            format!("code {code:#010X}")
-        } else {
-            format!("{message} (code {code:#010X})")
-        },
+        detail: driver_detail(code, &message),
+    }
+}
+
+/// `E_FAIL`: the driver failed and named no reason.
+const E_FAIL_CODE: i32 = 0x8000_4005_u32.cast_signed();
+
+/// The text for a driver failure with code `code` and Windows' `message` for it.
+///
+/// `E_FAIL` gets words of its own. Windows calls it "Unspecified error", which
+/// tells an operator nothing, and it is what some drivers answer for a jam in
+/// place of `WIA_ERROR_PAPER_JAM` (the Epson ES-500W does, for a jammed card).
+/// It is not reported as a jam, because it is not only that; the feeder is the
+/// first thing to look at.
+fn driver_detail(code: i32, message: &str) -> String {
+    if code == E_FAIL_CODE {
+        return format!(
+            "the driver gave no reason (code {code:#010X}). Check the feeder for a jam or a misfed page, then try again"
+        );
+    }
+    if message.trim().is_empty() {
+        format!("code {code:#010X}")
+    } else {
+        format!("{message} (code {code:#010X})")
+    }
+}
+
+#[cfg(test)]
+mod driver_detail_tests {
+    use super::{
+        E_FAIL_CODE,
+        driver_detail,
+    };
+
+    #[test]
+    fn an_unspecified_failure_points_at_the_feeder() {
+        let detail = driver_detail(E_FAIL_CODE, "Unspecified error");
+        assert!(detail.contains("jam"), "{detail}");
+        assert!(detail.contains("0x80004005"), "{detail}");
+        assert!(!detail.contains("Unspecified"), "{detail}");
+    }
+
+    #[test]
+    fn any_other_failure_keeps_windows_text_and_the_code() {
+        assert_eq!(driver_detail(5, "Access is denied."), "Access is denied. (code 0x00000005)");
+        assert_eq!(driver_detail(5, " "), "code 0x00000005");
     }
 }
 
